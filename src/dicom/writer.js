@@ -38,15 +38,6 @@ function concatUint8Arrays(arrays) {
   return out;
 }
 
-function safeBigInt(str, unsigned = false) {
-  try {
-    const val = BigInt((str || '0').trim());
-    return unsigned && val < 0n ? 0n : val;
-  } catch {
-    return 0n;
-  }
-}
-
 function makeItemHeader(g, e, length, le) {
   if (length !== 0xffffffff && (length % 2 || length > 0xfffffffe)) throw new Error('Invalid DICOM Item length.');
   const buf = new Uint8Array(8);
@@ -66,12 +57,18 @@ function padEven(bytes, padByte) {
 }
 
 /**
- * Encode numeric / AT value string into binary bytes.
+ * Encode a numeric / AT value for the inspector's byte preview.
+ * An invalid edit has no encoded preview.
  */
 export function encodeBinaryNumeric(value, vr, littleEndian, tag = '', original = null) {
-  const raw = (value ?? '').trim();
+  if (!validateVrValue(vr, value, tag).valid) return new Uint8Array(0);
+  return encodeValidatedBinaryNumeric(value, vr, littleEndian, tag, original);
+}
+
+function encodeValidatedBinaryNumeric(value, vr, littleEndian, tag, original) {
+  const raw = String(value ?? '').trim();
   if (raw === '') return new Uint8Array(0);
-  const parts = raw.split('\\').map((s) => s.trim()).filter((s) => s !== '');
+  const parts = raw.split('\\').map((s) => s.trim());
 
   const spec = VR_SPECS[vr];
   const itemSize = spec?.fixedLength || 4;
@@ -91,20 +88,20 @@ export function encodeBinaryNumeric(value, vr, littleEndian, tag = '', original 
     }
     switch (vr) {
       case 'US':
-        view.setUint16(off, Math.max(0, Math.min(65535, Number(str) || 0)), littleEndian);
+        view.setUint16(off, Number(str), littleEndian);
         break;
       case 'SS':
         if (isSignedLutDesc && i !== 1) {
-          view.setUint16(off, Math.max(0, Math.min(65535, Number(str) || 0)), littleEndian);
+          view.setUint16(off, Number(str), littleEndian);
         } else {
-          view.setInt16(off, Math.max(-32768, Math.min(32767, Number(str) || 0)), littleEndian);
+          view.setInt16(off, Number(str), littleEndian);
         }
         break;
       case 'UL':
-        view.setUint32(off, (Number(str) || 0) >>> 0, littleEndian);
+        view.setUint32(off, Number(str), littleEndian);
         break;
       case 'SL':
-        view.setInt32(off, (Number(str) || 0) | 0, littleEndian);
+        view.setInt32(off, Number(str), littleEndian);
         break;
       case 'FL':
         view.setFloat32(off, Number(str), littleEndian);
@@ -113,17 +110,15 @@ export function encodeBinaryNumeric(value, vr, littleEndian, tag = '', original 
         view.setFloat64(off, Number(str), littleEndian);
         break;
       case 'SV':
-        view.setBigInt64(off, safeBigInt(str, false), littleEndian);
+        view.setBigInt64(off, BigInt(str), littleEndian);
         break;
       case 'UV':
-        view.setBigUint64(off, safeBigInt(str, true), littleEndian);
+        view.setBigUint64(off, BigInt(str), littleEndian);
         break;
       case 'AT': {
-        const parsed = parseTagString(str);
-        if (parsed) {
-          view.setUint16(off, parsed.group, littleEndian);
-          view.setUint16(off + 2, parsed.element, littleEndian);
-        }
+        const { group, element } = parseTagString(str);
+        view.setUint16(off, group, littleEndian);
+        view.setUint16(off + 2, element, littleEndian);
         break;
       }
       default:
@@ -165,17 +160,7 @@ function buildElementHeader(group, element, vr, valueLength, explicit, littleEnd
 
   // Standard 16-bit explicit VR length
   if (valueLength > 0xffff) {
-    // Safety guard: fallback to 32-bit UN if value exceeds 65535 bytes on a 16-bit VR
-    const hdr = new Uint8Array(12);
-    const v = new DataView(hdr.buffer);
-    v.setUint16(0, group, littleEndian);
-    v.setUint16(2, element, littleEndian);
-    hdr[4] = 85; // 'U'
-    hdr[5] = 78; // 'N'
-    hdr[6] = 0;
-    hdr[7] = 0;
-    v.setUint32(8, valueLength >>> 0, littleEndian);
-    return hdr;
+    throw new Error(`DICOM Value Length ${valueLength} for VR ${vrCode} at ${tagHex(group, element)} exceeds 65535 bytes.`);
   }
 
   const hdr = new Uint8Array(8);
@@ -265,7 +250,11 @@ function serializeNode(node, explicit, littleEndian, charset, directory) {
 
   // 5) Numeric or AT node
   if (NUMERIC_VRS.has(node.vr) || node.vr === 'AT') {
-    const body = encodeBinaryNumeric(node.value, node.vr, littleEndian, node.tag, node.floatEncoding ?? node);
+    const tag = tagHex(node.group, node.element);
+    // The active-node preflight validates edits. A numeric node without retained bytes must also
+    // pass validation before it can be reconstructed from its string value.
+    if (node.status === 'unchanged') validateNumericValue(node, tag);
+    const body = encodeValidatedBinaryNumeric(node.value, node.vr, littleEndian, tag, node.floatEncoding ?? node);
     const hdr = buildElementHeader(node.group, node.element, node.vr, body.length, explicit, littleEndian);
     return concatUint8Arrays([hdr, body]);
   }
@@ -281,14 +270,34 @@ function serializeNode(node, explicit, littleEndian, charset, directory) {
   return concatUint8Arrays([hdr, body]);
 }
 
+function validateNumericValue(node, tag) {
+  const validation = validateVrValue(node.vr, node.value, tag);
+  if (!validation.valid) {
+    throw new Error(`Invalid ${node.vr} value at ${tag}: ${validation.messages.join(' ')}`);
+  }
+}
+
+function validateActiveNodes(nodes) {
+  const tags = new Set();
+  for (const node of nodes) {
+    const tag = tagHex(node.group, node.element);
+    if (tags.has(tag)) throw new Error(`Duplicate DICOM tag ${tag} in the same dataset.`);
+    tags.add(tag);
+
+    if (node.status !== 'unchanged' && (NUMERIC_VRS.has(node.vr) || node.vr === 'AT')) {
+      validateNumericValue(node, tag);
+    }
+  }
+}
+
 /**
  * Serialize a list of dataset nodes (sorted by Group, Element; excluding deleted nodes).
  */
 function serializeDatasetNodes(nodes, explicit, littleEndian, inheritedCharset = '', onElement, directory) {
   const active = (nodes || [])
     .filter((n) => n.status !== 'deleted')
-    .slice()
     .sort((a, b) => (a.group !== b.group ? a.group - b.group : a.element - b.element));
+  validateActiveNodes(active);
 
   // Determine dataset charset from (0008,0005) if present
   const csNode = active.find((n) => n.tag === '00080005');
@@ -316,7 +325,9 @@ function serializeDatasetNodes(nodes, explicit, littleEndian, inheritedCharset =
       n.tag === '00041220' ? directory : undefined));
     const membersTotalBytes = memberChunks.reduce((acc, c) => acc + c.length, 0);
 
-    if (groupLenNode) {
+    // Older parses could mistake an all-zero suffix for an empty Command Group Length.
+    const emptyCommandLength = group === 0 && groupLenNode?.status === 'unchanged' && groupLenNode.rawBytes?.length === 0;
+    if (groupLenNode && !emptyCommandLength) {
       if (membersTotalBytes > 0xffffffff) throw new Error('DICOM Group Length exceeds its 32-bit field.');
       const lenBuf = new Uint8Array(4);
       new DataView(lenBuf.buffer).setUint32(0, membersTotalBytes >>> 0, littleEndian);
@@ -408,9 +419,12 @@ export async function writeDicomDocument(doc) {
     const dicm = new Uint8Array([0x44, 0x49, 0x43, 0x4d]);
     parts.push(preamble, dicm);
 
-    // Serialize all active group 0002 nodes EXCEPT (0002,0000)
-    const activeMeta = (doc.metaNodes || []).filter((n) => n.status !== 'deleted' && n.tag !== '00020000' &&
+    const originalMeta = doc.metaNodes || [];
+    const retainedMeta = originalMeta.filter((n) => n.status !== 'deleted' &&
       (!doc.deidentified || !DEIDENTIFIED_META_REMOVALS.has(n.tag)));
+    validateActiveNodes(retainedMeta);
+    // The File Meta Information Group Length is recalculated below.
+    const activeMeta = retainedMeta.filter((n) => n.tag !== '00020000');
     const mainClass = doc.datasetNodes.find((node) => node.tag === '00080016' && node.status !== 'deleted')?.value.trim();
     const metaClass = activeMeta.find((node) => node.tag === '00020002')?.value.trim();
     const isDicomDir = metaClass === DICOMDIR_SOP_CLASS || mainClass === DICOMDIR_SOP_CLASS;
@@ -446,7 +460,6 @@ export async function writeDicomDocument(doc) {
     }
     // Many real files never had these Type 1 elements; supply them instead of refusing to save.
     // An element the user explicitly deleted is still reported by checkRequiredMeta.
-    const originalMeta = doc.metaNodes || [];
     if (!originalMeta.some((node) => node.tag === '00020001')) {
       activeMeta.push({ tag: '00020001', group: 0x0002, element: 0x0001, vr: 'OB', isBinary: true,
         rawBytes: Uint8Array.of(0x00, 0x01), value: '', status: 'unchanged' });

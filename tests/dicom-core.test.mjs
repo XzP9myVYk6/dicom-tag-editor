@@ -13,6 +13,7 @@ import { extractSrDocument, formatSrMarkdown } from '../src/dicom/srParser.js';
 import { isWellKnownDicomUid } from '../src/dicom/uid.js';
 import { validateVrValue, VR_32BIT_LENGTH } from '../src/dicom/vrSpec.js';
 import { encodeBinaryNumeric, writeDicomDocument } from '../src/dicom/writer.js';
+import { PixelPanel } from '../src/ui/pixelPanel.js';
 import { buildZipArchive } from '../src/utils/zipWriter.js';
 
 globalThis.localStorage = { getItem: () => null, setItem() {} };
@@ -675,4 +676,156 @@ test('pixel QA checks required geometry, bit ranges, and native byte counts', as
   assert.ok(qa.errors.some((error) => error.tag === '(0028,0103)'));
   find(sample.datasetNodes, '00280101').value = '0';
   assert.ok(runDicomQaCheck(sample).errors.some((error) => error.code === 'qaPixelBitsInvalid'));
+});
+
+test('top-level NUL padding is ignored and never becomes a Command Group Length on save', async () => {
+  for (const syntax of [EXPLICIT_LE, EXPLICIT_BE, IMPLICIT_LE]) {
+    const dataset = element('00100010', 'PN', 'TEST^ONE', {
+      littleEndian: syntax !== EXPLICIT_BE, implicit: syntax === IMPLICIT_LE,
+    });
+    const bytes = part10(dataset, { syntax });
+    for (const count of [2, 4, 6, 8, 10, 24]) {
+      const padding = Buffer.alloc(count);
+      const doc = await parse(join(bytes, padding));
+      assert.deepEqual(doc.datasetNodes.map((node) => node.tag), ['00100010']);
+      assert.deepEqual(Buffer.from(await writeDicomDocument(doc)), bytes);
+      const raw = await parse(join(dataset, padding));
+      assert.equal(raw.transferSyntaxUid, syntax);
+      assert.deepEqual(raw.datasetNodes.map((node) => node.tag), ['00100010']);
+    }
+    await assert.rejects(parse(join(bytes, hex('00 00 00 01'))), { code: 'TRUNCATED_HEADER' });
+  }
+
+  const bytes = part10(element('00100010', 'PN', 'TEST^ONE'));
+  const legacyDoc = await parse(bytes);
+  legacyDoc.datasetNodes.push({
+    tag: '00000000', group: 0, element: 0, vr: 'UL', status: 'unchanged', rawBytes: Buffer.alloc(0),
+  });
+  assert.deepEqual(Buffer.from(await writeDicomDocument(legacyDoc)), bytes);
+
+  const commandLength = element('00000000', 'UL', ul(0), { implicit: true });
+  const command = await parse(join(commandLength, Buffer.alloc(8)), { transferSyntaxUid: IMPLICIT_LE });
+  assert.deepEqual(Buffer.from(await writeDicomDocument(command)), commandLength);
+});
+
+test('writer rejects same-level duplicates and allows the same tag in separate items', async () => {
+  const patientId = element('00100020', 'LO', 'ID');
+  const root = await parse(part10(join(patientId, patientId)));
+  await assert.rejects(writeDicomDocument(root), /Duplicate DICOM tag 00100020/);
+  root.datasetNodes[1].status = 'deleted';
+  assert.deepEqual(Buffer.from(await writeDicomDocument(root)), part10(patientId));
+
+  const sequence = (body) => part10(element('00081115', 'SQ', body));
+  const duplicate = await parse(sequence(item(join(patientId, patientId))));
+  await assert.rejects(writeDicomDocument(duplicate), /Duplicate DICOM tag 00100020/);
+  const separate = sequence(join(item(patientId), item(patientId)));
+  assert.deepEqual(Buffer.from(await writeDicomDocument(await parse(separate))), separate);
+
+  const groupLength = element('00080000', 'UL', ul(0));
+  await assert.rejects(writeDicomDocument(await parse(part10(join(groupLength, groupLength)))), /Duplicate DICOM tag 00080000/);
+
+  const duplicateMeta = part10(patientId, { extraMeta: [element('00020003', 'UI', '2.25.1')] });
+  await assert.rejects(writeDicomDocument(await parse(duplicateMeta)), /Duplicate DICOM tag 00020003/);
+});
+
+test('invalid binary numeric edits fail validation and saving while unchanged bytes are preserved', async () => {
+  const cases = [
+    ['US', '65536'], ['US', 'abc'], ['US', '1.5'], ['SS', '-32769'], ['UL', '4294967296'], ['SL', '2147483648'],
+    ['UV', '-1'], ['UV', '18446744073709551616'], ['SV', '-9223372036854775809'],
+    ['US', '1\\\\2'], ['US', '1\\'], ['SL', '1\\ \\2'], ['FL', 'abc'], ['FL', '3.5e38'], ['FD', '1e309'],
+    ['FL', '1e-46'], ['FD', '1e-325'],
+    ['AT', 'not a tag'], ['AT', '(0010,0020'], ['AT', '\\(0010,0020)'],
+  ];
+  const tag = '00191001';
+  assert.equal(encodeBinaryNumeric('1\\\\2', 'US', true, tag).length, 0);
+  for (const [vr, value] of cases) {
+    const bytes = part10(element(tag, vr));
+    const doc = await parse(bytes);
+    const node = doc.datasetNodes[0];
+    assert.equal(validateVrValue(vr, value, tag).severity, 'error', `${vr} ${value}`);
+    node.value = value;
+    assert.deepEqual(Buffer.from(await writeDicomDocument(doc)), bytes);
+    for (const status of ['modified', 'added']) {
+      node.status = status;
+      await assert.rejects(writeDicomDocument(doc), new RegExp(`Invalid ${vr} value at 00191001`));
+    }
+  }
+
+  const doc = await parse(part10(element(tag, 'US', numberBytes(9))));
+  Object.assign(doc.datasetNodes[0], { status: 'modified', value: '' });
+  assert.equal((await parse(await writeDicomDocument(doc))).datasetNodes[0].rawBytes.length, 0);
+});
+
+test('oversize Explicit VR values with 16-bit lengths are rejected', async () => {
+  const tag = '00191001';
+  const doc = await parse(part10(element(tag, 'US')));
+  const node = doc.datasetNodes[0];
+  Object.assign(node, { status: 'modified', value: Array(32767).fill('1').join('\\') });
+  const output = await parse(await writeDicomDocument(doc));
+  assert.deepEqual([output.datasetNodes[0].vr, output.datasetNodes[0].rawLength], ['US', 65534]);
+  node.value += '\\1';
+  await assert.rejects(writeDicomDocument(doc), /65536.*US.*65535/);
+
+  const implicit = part10(element('00280010', 'US', Buffer.alloc(65536), { implicit: true }), { syntax: IMPLICIT_LE });
+  assert.deepEqual(Buffer.from(await writeDicomDocument(await parse(implicit))), implicit);
+});
+
+test('sub-unit automatic windows preserve contrast in preview and PNG export', async (t) => {
+  const meta = frameMeta({ rescaleSlope: 0.25, rescaleIntercept: 100, pixelNode: { rawBytes: Uint8Array.of(0, 1, 2) }, cols: 3 });
+  const decoded = await decodePixelFrame(meta);
+  assert.deepEqual([...decoded.values], [100, 100.25, 100.5]);
+  assert.equal(decoded.autoWW, 0.5);
+  for (const settings of [undefined, { wc: decoded.autoWC, ww: decoded.autoWW }]) {
+    const canvas = canvasMock();
+    renderFrameToCanvas(canvas, decoded, meta, settings);
+    assert.deepEqual(canvas.pixels.filter((_, index) => index % 4 === 0), [0, 128, 255]);
+  }
+
+  const tagWindow = { ...meta, windowCenter: 100.5, windowWidth: 1 };
+  const canvas = canvasMock();
+  renderFrameToCanvas(canvas, await decodePixelFrame(tagWindow), tagWindow);
+  assert.deepEqual(canvas.pixels.filter((_, index) => index % 4 === 0), [0, 255, 255]);
+
+  const pngCanvas = canvasMock();
+  let pngType;
+  pngCanvas.toBlob = (callback, type) => {
+    pngType = type;
+    callback(new Blob([], { type }));
+  };
+  const originalDocument = globalThis.document;
+  globalThis.document = {
+    body: { appendChild() {} },
+    createElement: (tag) => tag === 'canvas' ? pngCanvas : { click() {}, remove() {} },
+  };
+  t.after(() => {
+    if (originalDocument === undefined) delete globalThis.document;
+    else globalThis.document = originalDocument;
+  });
+  const doc = { fileName: 'fractional.dcm', datasetNodes: [
+    valueNode('00280010', 1), valueNode('00280011', 3), valueNode('00280100', 8),
+    valueNode('00281052', 100, 'DS'), valueNode('00281053', 0.25, 'DS'),
+    { tag: '7FE00010', rawBytes: meta.pixelNode.rawBytes },
+  ] };
+  const panel = new PixelPanel({ addEventListener() {} }, { doc, viewMode: 'raw' });
+  assert.equal(await panel.exportPng(), true);
+  assert.equal(pngType, 'image/png');
+  assert.deepEqual(pngCanvas.pixels.filter((_, index) => index % 4 === 0), [0, 128, 255]);
+});
+
+test('defined-length items tolerate a final zero-length item delimiter with a warning', async () => {
+  const child = element('00100020', 'LO', 'ID');
+  const sequence = (body) => part10(element('00081115', 'SQ', body));
+  const doc = await parse(sequence(join(item(join(child, itemEnd)), item(child))));
+  const [sq] = doc.datasetNodes;
+  assert.equal(sq.validation.severity, 'warning');
+  assert.match(sq.validation.messages[0], /Item Delimitation/);
+  assert.deepEqual(sq.items.map(({ undefinedLength, children }) => [undefinedLength, children[0].value]),
+    [[false, 'ID'], [false, 'ID']]);
+  assert.deepEqual(Buffer.from(await writeDicomDocument(doc)), sequence(join(item(child), item(child))));
+
+  const nonzeroDelimiter = element('FFFEE00D', 'na', hex('01 02'), { implicit: true });
+  for (const bad of [join(itemEnd, child), join(child, nonzeroDelimiter)]) {
+    await assert.rejects(parse(sequence(item(bad))), { code: 'UNEXPECTED_ITEM' });
+  }
+  await assert.rejects(parse(sequence(item(join(child, Buffer.alloc(4))))), { code: 'TRUNCATED_HEADER' });
 });

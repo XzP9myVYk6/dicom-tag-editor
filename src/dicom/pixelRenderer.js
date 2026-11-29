@@ -834,10 +834,13 @@ export function renderFrameToCanvas(canvas, decoded, meta, { wc, ww, invert = fa
   const dst = imgData.data;
   const vals = decoded.values;
   const center = wc ?? decoded.windowCenter ?? meta.windowCenter ?? decoded.autoWC;
-  const width = ww ?? decoded.windowWidth ?? meta.windowWidth ?? decoded.autoWW;
+  const tagWidth = decoded.windowWidth ?? meta.windowWidth;
+  const width = ww ?? tagWidth ?? decoded.autoWW;
   const voi = decoded.voiFunction || meta.voiFunction || 'LINEAR';
-  const span = voi === 'LINEAR_EXACT' ? Math.max(Number.MIN_VALUE, width) : Math.max(1, width) - 1;
-  const midpoint = voi === 'LINEAR_EXACT' ? center : center - 0.5;
+  // Preview and PNG export can both pass the automatic width as an explicit option.
+  const useExact = voi === 'LINEAR_EXACT' || (voi === 'LINEAR' && width < 1 && width === decoded.autoWW && width !== tagWidth);
+  const span = useExact ? Math.max(Number.MIN_VALUE, width) : Math.max(1, width) - 1;
+  const midpoint = useExact ? center : center - 0.5;
   const low = midpoint - span / 2;
   const high = midpoint + span / 2;
   const sigmoidWidth = Math.max(Number.MIN_VALUE, width);

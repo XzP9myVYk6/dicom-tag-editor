@@ -289,7 +289,7 @@ export function validateVrValue(vr, value, tag = '') {
     return { valid: true, severity: 'ok', messages: [] };
   }
 
-  const raw = value ?? '';
+  const raw = String(value ?? '');
   if (raw === '') {
     return { valid: true, severity: 'ok', messages: [] };
   }
@@ -310,8 +310,8 @@ export function validateVrValue(vr, value, tag = '') {
     const part = parts[i];
     const prefix = parts.length > 1 ? t('valItemPrefix', { n: i + 1 }) : '';
 
-    // Empty item inside multi-value is allowed in DICOM (Type 2 / empty component), skip format checks if empty
-    if (part === '') continue;
+    // Text VRs may have empty components. Fixed-width numeric and AT values need bytes for each component.
+    if (part === '' && !NUMERIC_VRS.has(vr) && vr !== 'AT') continue;
 
     switch (vr) {
       case 'AE': {
@@ -327,7 +327,9 @@ export function validateVrValue(vr, value, tag = '') {
         break;
       }
       case 'AT': {
-        if (!/^\(?[0-9A-Fa-f]{4},?\s*[0-9A-Fa-f]{4}\)?$/.test(part.trim())) {
+        const trimmed = part.trim();
+        const componentTag = trimmed.startsWith('(') && trimmed.endsWith(')') ? trimmed.slice(1, -1) : trimmed;
+        if (!/^[0-9a-f]{4},?\s*[0-9a-f]{4}$/i.test(componentTag)) {
           pushError(`${prefix}${t('valAtFormat')}`);
         }
         break;
@@ -481,7 +483,11 @@ export function validateVrValue(vr, value, tag = '') {
       case 'FL':
       case 'FD': {
         const trimmed = part.trim();
-        if (trimmed !== 'NaN' && !/^[+-]?(?:Infinity|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)$/.test(trimmed)) {
+        if (/^(?:NaN|[+-]?Infinity)$/.test(trimmed)) break;
+        const decimal = /^([+-]?(?:\d+\.?\d*|\.\d+))(?:[eE][+-]?\d+)?$/.exec(trimmed);
+        const number = Number(trimmed);
+        const encoded = vr === 'FL' ? Math.fround(number) : number;
+        if (!decimal || !Number.isFinite(encoded) || (encoded === 0 && /[1-9]/.test(decimal[1]))) {
           pushError(`${prefix}${t('valFloatInvalid')}`);
         }
         break;

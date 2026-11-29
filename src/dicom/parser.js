@@ -295,8 +295,18 @@ function readExplicitHeader(bytes, view, pos, end, littleEndian, tag) {
   return { vr: known ? code : 'UN', encodedVr: known ? undefined : code, length: view.getUint32(pos + 4, littleEndian), next: pos + 8 };
 }
 
+function findTrailingZeroStart(bytes, end) {
+  while (end > 0 && bytes[end - 1] === 0) end--;
+  return end;
+}
+
+function isZeroPadding(bytes, start, end) {
+  return bytes.subarray(start, end).every((byte) => byte === 0);
+}
+
 /** Rank raw transfer syntaxes by a bounded, allocation-free probe of element headers. */
 function detectRawSyntax(bytes, view, startOffset) {
+  let paddingStart;
   const probe = (explicit, littleEndian) => {
     let position = startOffset;
     let score = 0;
@@ -304,6 +314,10 @@ function detectRawSyntax(bytes, view, startOffset) {
     for (let i = 0; i < 12 && position + 8 <= bytes.length; i++) {
       const group = view.getUint16(position, littleEndian);
       const element = view.getUint16(position + 2, littleEndian);
+      if (group === 0 && element === 0 && view.getUint32(position + 4, littleEndian) === 0) {
+        paddingStart ??= findTrailingZeroStart(bytes, bytes.length);
+        if (position >= paddingStart) return score + 3;
+      }
       const tagNumber = group * 65536 + element;
       const info = lookupTag(group, element);
       if (group === 0xfffe || group === 0xffff) return score - 8;
@@ -324,7 +338,7 @@ function detectRawSyntax(bytes, view, startOffset) {
       position = header.next + header.length;
       if (header.length % 2 || position > bytes.length) return score - 8;
       score += 2;
-      if (position === bytes.length) return score + 3;
+      if (bytes.length - position < 8 && isZeroPadding(bytes, position, bytes.length)) return score + 3;
     }
     return score;
   };
@@ -454,6 +468,8 @@ function parseDatasetRange(bytes, view, startOffset, endOffset, opts) {
     stopAfterGroup0002 = false,
     inheritedCharset = '',
     expectItemDelimiter = false,
+    definedItemWarnings,
+    allowTrailingZeroPadding = false,
     ignoreGroupLength = false,
     depth = 0,
   } = opts;
@@ -465,6 +481,7 @@ function parseDatasetRange(bytes, view, startOffset, endOffset, opts) {
   let pos = startOffset;
   let charset = inheritedCharset;
   let declaredMetaEnd = null;
+  let paddingStart;
   const nodes = [];
   const privateCreators = new Map();
 
@@ -472,6 +489,14 @@ function parseDatasetRange(bytes, view, startOffset, endOffset, opts) {
     const tagStart = pos;
     const group = view.getUint16(pos, littleEndian);
     const element = view.getUint16(pos + 2, littleEndian);
+
+    if (allowTrailingZeroPadding && group === 0 && element === 0 && view.getUint32(pos + 4, littleEndian) === 0) {
+      paddingStart ??= findTrailingZeroStart(bytes, endOffset);
+      if (pos >= paddingStart) {
+        pos = endOffset;
+        break;
+      }
+    }
 
     if (stopAfterGroup0002 && group !== 0x0002) {
       if (declaredMetaEnd !== null) {
@@ -481,8 +506,13 @@ function parseDatasetRange(bytes, view, startOffset, endOffset, opts) {
     }
 
     if (group === 0xfffe) {
-      if (expectItemDelimiter && element === 0xe00d && view.getUint32(pos + 4, littleEndian) === 0) {
-        return { nodes, nextOffset: pos + 8 };
+      if (element === 0xe00d && view.getUint32(pos + 4, littleEndian) === 0) {
+        if (expectItemDelimiter) return { nodes, nextOffset: pos + 8 };
+        if (definedItemWarnings && pos + 8 === endOffset) {
+          definedItemWarnings.push(`Ignored an unexpected Item Delimitation Item (FFFE,E00D) at offset ${pos} in a defined-length item.`);
+          pos = endOffset;
+          break;
+        }
       }
       throw new DicomParseError(
         'UNEXPECTED_ITEM',
@@ -544,6 +574,7 @@ function parseDatasetRange(bytes, view, startOffset, endOffset, opts) {
       const itemExplicit = explicit && !sequenceEncodedAsUn;
       const itemLittleEndian = sequenceEncodedAsUn || littleEndian;
       const items = [];
+      const itemWarnings = [];
       let sqPos = pos;
       let delimited = false;
 
@@ -572,6 +603,7 @@ function parseDatasetRange(bytes, view, startOffset, endOffset, opts) {
           littleEndian: itemLittleEndian,
           inheritedCharset: charset,
           expectItemDelimiter: itemUndef,
+          definedItemWarnings: itemUndef ? undefined : itemWarnings,
           depth: depth + 1,
         });
         const itemObj = { id: genNodeId(), offset: itemStart, undefinedLength: itemUndef, children: itemResult.nodes };
@@ -618,7 +650,7 @@ function parseDatasetRange(bytes, view, startOffset, endOffset, opts) {
         value: '',
         items,
         status: 'unchanged',
-        validation: { valid: true, severity: 'ok', messages: [] },
+        validation: { valid: true, severity: itemWarnings.length ? 'warning' : 'ok', messages: itemWarnings },
       });
       pos = sqPos;
       continue;
@@ -765,6 +797,9 @@ function parseDatasetRange(bytes, view, startOffset, endOffset, opts) {
       'Missing DICOM Item Delimitation Item (FFFE,E00D).',
       { offset: pos }
     );
+  }
+  if (allowTrailingZeroPadding && pos < endOffset && isZeroPadding(bytes, pos, endOffset)) {
+    pos = endOffset;
   }
   if ((!stopAfterGroup0002 || declaredMetaEnd !== null) && pos !== endOffset) {
     throw new DicomParseError(
@@ -929,9 +964,7 @@ export async function parseDicomBuffer(arrayBuffer, fileName = 'untitled.dcm', o
     const mainResult = parseDatasetRange(datasetBytes, datasetView, datasetStart, datasetEnd, {
       explicit: tsInfo.explicit,
       littleEndian: tsInfo.littleEndian,
-      isMetaSection: false,
-      stopAfterGroup0002: false,
-      inheritedCharset: '',
+      allowTrailingZeroPadding: true,
     });
 
     if (mainResult.nodes.length === 0) {
