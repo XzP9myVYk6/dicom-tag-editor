@@ -10,7 +10,7 @@ import { parseTagString, searchDictionary, lookupTag, tagHex } from '../dicom/di
 import { formatByteSize } from '../dicom/parser.js';
 import { ANONYMIZE_PRESET_TAGS, ANONYMIZE_PROFILES } from '../dicom/phiSpec.js';
 import { runDicomQaCheck } from '../dicom/qaChecker.js';
-import { getReadOnlyTagMessage } from '../state/store.js';
+import { canRestoreDeletedNode, getReadOnlyTagMessage } from '../state/store.js';
 import { copyTextToClipboard } from '../utils/uiHelpers.js';
 import { icons, escapeHtml } from './icons.js';
 import { t, getLang, getLocalizedVrText } from '../i18n.js';
@@ -267,7 +267,7 @@ export class ModalManager {
         targetSection: target ? target.section : null,
       });
       if (res?.locked) {
-        feedbackEl.innerHTML = `<span class="text-danger">${escapeHtml(t(getReadOnlyTagMessage(tagHex(parsed.group, parsed.element))))}</span>`;
+        feedbackEl.innerHTML = `<span class="text-danger">${escapeHtml(t(getReadOnlyTagMessage(tagHex(parsed.group, parsed.element), this.store.doc)))}</span>`;
         return;
       }
       if (res?.invalidLocation) {
@@ -336,7 +336,7 @@ export class ModalManager {
                   <td>${escapeHtml(node.keyword)} <span class="muted">(${escapeHtml(node.vr)})</span></td>
                   <td class="mono diff-cell-old">${escapeHtml(oldText)}</td>
                   <td class="mono diff-cell-new">${escapeHtml(newText)}</td>
-                  <td>${getReadOnlyTagMessage(node.tag) ? '' : `<button class="btn btn-xs" data-diff-revert="${node.id}" title="${escapeHtml(t('modalDiffRevertTitle'))}">${icons.rotateCcw(13)}</button>`}</td>
+                  <td>${getReadOnlyTagMessage(node.tag, this.store.doc) ? '' : this._diffRevertButtonHtml(node)}</td>
                 </tr>
               `;
               })
@@ -381,7 +381,12 @@ export class ModalManager {
     this.root.querySelectorAll('[data-diff-revert]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const prevScroll = this.root.querySelector('.modal-scroll')?.scrollTop || 0;
-        this.store.revertNode(btn.dataset.diffRevert);
+        // revertNode applies the shared restore guard (canRestoreDeletedNode) before undeleting.
+        const res = this.store.revertNode(btn.dataset.diffRevert);
+        if (res?.blocked === 'duplicate') {
+          const node = this.store.findNodeInfo(btn.dataset.diffRevert)?.node;
+          this.callbacks.onToast?.(t('toastRestoreDuplicate', { tag: node?.formattedTag || '' }), 'warn');
+        }
         this.openDiff(); // refresh table
         const scrollEl = this.root.querySelector('.modal-scroll');
         if (scrollEl) scrollEl.scrollTop = prevScroll;
@@ -397,6 +402,13 @@ export class ModalManager {
     }
   }
 
+  _diffRevertButtonHtml(node) {
+    const info = this.store.findNodeInfo(node.id);
+    const blocked = info && !canRestoreDeletedNode(node, info.parentList);
+    const title = blocked ? t('toastRestoreDuplicate', { tag: node.formattedTag }) : t('modalDiffRevertTitle');
+    return `<button class="btn btn-xs" data-diff-revert="${node.id}" title="${escapeHtml(title)}"${blocked ? ' disabled aria-disabled="true"' : ''}>${icons.rotateCcw(13)}</button>`;
+  }
+
   /**
    * Open Anonymize preset modal with Basic/HIPAA/Teaching profiles, Date Shifting, and live preview.
    */
@@ -410,7 +422,8 @@ export class ModalManager {
         if (n.status === 'deleted') continue;
         if (n.isSequence) {
           for (const item of n.items || []) collectCur(item.children);
-        } else if (!n.isBinary && !currentMap.has(n.tag)) {
+        } else if (!currentMap.has(n.tag)) {
+          // Binary/UN-encoded PHI still exists and is shown (as its placeholder) instead of "missing".
           currentMap.set(n.tag, n.value);
         }
       }
@@ -491,6 +504,10 @@ export class ModalManager {
               <input type="checkbox" id="anon-strip-private" />
               <span>${escapeHtml(t('modalAnonStripPrivate'))}</span>
             </label>
+            <div class="val-feedback val-warn small hidden" id="anon-private-warn">
+              ${icons.alertCircle(13)}
+              <span>${escapeHtml(t('modalAnonPrivateKeptWarn'))}</span>
+            </div>
             <label class="checkbox-row">
               <input type="checkbox" id="anon-regen-uid" />
               <span>${escapeHtml(t('modalAnonRegenUid'))}</span>
@@ -501,6 +518,11 @@ export class ModalManager {
                 <strong>${escapeHtml(t('modalAnonScopeAll', { n: this.store.files.length }))}</strong>
               </label>
             ` : ''}
+          </div>
+
+          <div class="val-feedback val-error hidden" id="anon-unsafe-phi" style="margin-top:12px">
+            ${icons.alertCircle(15)}
+            <span id="anon-unsafe-phi-text"></span>
           </div>
 
           <div class="val-feedback val-warn" style="margin-top:12px">
@@ -526,6 +548,9 @@ export class ModalManager {
     const stripPrivateCb = this.root.querySelector('#anon-strip-private');
     const regenUidCb = this.root.querySelector('#anon-regen-uid');
     const previewBar = this.root.querySelector('#anon-preview-bar');
+    const privateWarn = this.root.querySelector('#anon-private-warn');
+    const unsafeBox = this.root.querySelector('#anon-unsafe-phi');
+    const unsafeText = this.root.querySelector('#anon-unsafe-phi-text');
 
     const collectRulesAndOpts = () => {
       const rules = [];
@@ -565,33 +590,39 @@ export class ModalManager {
         priv: b.privateDeletes,
         uids: b.uidChanges,
       });
+      privateWarn.classList.toggle('hidden', stripPrivateCb.checked);
+      const unsafe = b.unsafePhiTags || [];
+      unsafeBox.classList.toggle('hidden', unsafe.length === 0);
+      unsafeText.textContent = unsafe.length ? t('modalAnonUnsafePhi', { tags: unsafe.join(', ') }) : '';
+    };
+
+    // Single source of truth for a profile's options, used both on first open and on re-click.
+    const applyProfile = (pid) => {
+      const prof = ANONYMIZE_PROFILES[pid];
+      if (!prof) return;
+      activeProfile = pid;
+      this.root.querySelectorAll('[data-anon-profile]').forEach((b) =>
+        b.classList.toggle('active', b.dataset.anonProfile === pid)
+      );
+      this.root.querySelectorAll('[data-anon-check]').forEach((cb) => {
+        const tagDef = ANONYMIZE_PRESET_TAGS.find((p) => p.tag === cb.dataset.anonCheck);
+        if (tagDef) cb.checked = tagDef.profiles.includes(pid);
+      });
+      markDeidCb.checked = prof.markDeidentified;
+      stripPrivateCb.checked = prof.stripPrivate;
+      regenUidCb.checked = prof.regenerateUids;
+      shiftDatesCb.checked = prof.shiftDates;
+      dateDaysInp.value = String(prof.dateShiftDays);
+      updatePreview();
     };
 
     this.root.querySelectorAll('[data-anon-profile]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const pid = btn.dataset.anonProfile;
-        const prof = ANONYMIZE_PROFILES[pid];
-        if (!prof) return;
-        activeProfile = pid;
-        this.root.querySelectorAll('[data-anon-profile]').forEach((b) =>
-          b.classList.toggle('active', b.dataset.anonProfile === pid)
-        );
-        this.root.querySelectorAll('[data-anon-check]').forEach((cb) => {
-          const tagDef = ANONYMIZE_PRESET_TAGS.find((p) => p.tag === cb.dataset.anonCheck);
-          if (tagDef) cb.checked = tagDef.profiles.includes(pid);
-        });
-        markDeidCb.checked = prof.markDeidentified;
-        stripPrivateCb.checked = prof.stripPrivate;
-        regenUidCb.checked = prof.regenerateUids;
-        shiftDatesCb.checked = prof.shiftDates;
-        dateDaysInp.value = String(prof.dateShiftDays);
-        updatePreview();
-      });
+      btn.addEventListener('click', () => applyProfile(btn.dataset.anonProfile));
     });
 
     this.root.querySelector('.modal-body').addEventListener('change', updatePreview);
     this.root.querySelector('.modal-body').addEventListener('input', updatePreview);
-    updatePreview();
+    applyProfile(activeProfile);
 
     this.root.querySelector('#btn-apply-anon').addEventListener('click', async () => {
       const { rules, opts } = collectRulesAndOpts();
@@ -608,6 +639,12 @@ export class ModalManager {
           );
           if (res.skippedFiles) this.callbacks.onToast?.(t('toastAnonSkipped', { count: res.skippedFiles }), 'warn');
           if (res.dateSkips) this.callbacks.onToast?.(t('toastAnonDateSkipped', { count: res.dateSkips }), 'warn');
+          if (res.unsafePhiFiles) {
+            this.callbacks.onToast?.(
+              t('toastAnonUnsafePhiFiles', { files: res.unsafePhiFiles, tags: res.unsafePhiTags.join(', ') }),
+              'error'
+            );
+          }
         } else {
           const count = this.store.applyAnonymization(rules, opts);
           this.callbacks.onToast?.(
@@ -616,6 +653,8 @@ export class ModalManager {
           );
           const dateSkips = this.store.lastAnonymizeDateSkips || 0;
           if (dateSkips) this.callbacks.onToast?.(t('toastAnonDateSkipped', { count: dateSkips }), 'warn');
+          const unsafe = this.store.lastAnonymizeUnsafePhiTags || [];
+          if (unsafe.length) this.callbacks.onToast?.(t('toastAnonUnsafePhi', { tags: unsafe.join(', ') }), 'error');
         }
       } catch (err) {
         this.callbacks.onToast?.(t('toastAnonErr', { msg: err.message }), 'error');

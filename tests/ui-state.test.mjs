@@ -985,3 +985,451 @@ test('auto window keeps fractional values for small modality ranges', async () =
   assert.ok(Math.abs(decoded.autoWW - span) < 1e-9);
   assert.ok(Math.abs(decoded.autoWC - (decoded.min + span / 2)) < 1e-9);
 });
+
+// ---------------------------------------------------------------------------
+// Audit fixes: state / anonymization / modals / file I/O
+// ---------------------------------------------------------------------------
+
+// Minimal HTML-to-element fake: enough of the DOM for ModalManager's anonymize/diff modals.
+function createFakeModalRoot() {
+  const toCamel = (name) => name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+  const makeEl = (tag, attrs) => {
+    const classes = new Set(String(attrs.class || '').split(/\s+/).filter(Boolean));
+    const listeners = new Map();
+    const dataset = {};
+    for (const [k, v] of Object.entries(attrs)) if (k.startsWith('data-')) dataset[toCamel(k.slice(5))] = v;
+    return {
+      tagName: tag.toUpperCase(),
+      attrs,
+      dataset,
+      id: attrs.id || '',
+      checked: 'checked' in attrs,
+      disabled: 'disabled' in attrs,
+      value: attrs.value ?? '',
+      textContent: '',
+      scrollTop: 0,
+      classList: {
+        contains: (c) => classes.has(c),
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, on) => ((on ?? !classes.has(c)) ? classes.add(c) : classes.delete(c)),
+      },
+      hasAttribute: (n) => n in attrs,
+      setAttribute: (n, v) => { attrs[n] = v; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type) { for (const fn of listeners.get(type) || []) fn({ target: this }); },
+      click() { this.dispatch('click'); },
+      focus() {},
+    };
+  };
+  const matches = (el, sel) => {
+    if (sel.startsWith('#')) return el.attrs.id === sel.slice(1);
+    if (sel.startsWith('.')) return el.classList.contains(sel.slice(1));
+    const m = sel.match(/^\[([\w-]+)(?:="([^"]*)")?\]$/);
+    if (!m) return false;
+    return m[1] in el.attrs && (m[2] === undefined || el.attrs[m[1]] === m[2]);
+  };
+  let elements = [];
+  let html = '';
+  const rootClasses = new Set(['hidden']);
+  const root = {
+    get innerHTML() { return html; },
+    set innerHTML(v) {
+      html = v;
+      elements = [];
+      for (const [, tag, rawAttrs] of v.matchAll(/<([a-zA-Z]+)([^>]*)>/g)) {
+        const attrs = {};
+        for (const [, k, val] of rawAttrs.matchAll(/([\w:-]+)(?:="([^"]*)")?/g)) attrs[k] = val ?? '';
+        elements.push(makeEl(tag, attrs));
+      }
+    },
+    classList: {
+      contains: (c) => rootClasses.has(c),
+      add: (c) => rootClasses.add(c),
+      remove: (c) => rootClasses.delete(c),
+    },
+    addEventListener() {},
+    querySelector: (sel) => elements.find((el) => matches(el, sel)) || null,
+    querySelectorAll: (sel) => elements.filter((el) => matches(el, sel)),
+  };
+  return root;
+}
+
+function openModalManager(store, callbacks = {}) {
+  const root = createFakeModalRoot();
+  const modal = new ModalManager(root, store, callbacks);
+  modal._showModal = () => root.classList.remove('hidden');
+  modal.close = () => { root.classList.add('hidden'); };
+  return { root, modal };
+}
+
+// Re-encode a dataset tag as Explicit UN on disk (opaque binary) and reopen it.
+async function docWithExplicitUn(tags, name = 'un.dcm') {
+  const base = await parseDicomBuffer(await generateSampleDicomBuffer(), name);
+  for (const tag of tags) {
+    const node = base.datasetNodes.find((n) => n.tag === tag);
+    node.vr = 'UN';
+    node.isBinary = true;
+  }
+  return parseDicomBuffer(await writeDicomDocument(base), name);
+}
+
+test('anonymization re-encodes Explicit UN standard PHI tags with their text dictionary VR', async () => {
+  const doc = await docWithExplicitUn(['00100010', '00100030']);
+  const pn = patientName(doc);
+  const birth = doc.datasetNodes.find((n) => n.tag === '00100030');
+  assert.equal(pn.vr, 'UN');
+  assert.equal(pn.isBinary, true);
+  const originalRaw = pn.rawBytes;
+
+  const store = new AppStore();
+  store.loadDocument(doc);
+  const rules = [
+    { tag: '00100010', action: 'replace', replacement: 'ANONYMOUS' },
+    { tag: '00100030', action: 'empty', replacement: '' },
+  ];
+  const preview = store.previewAnonymization(rules, { markDeidentified: true, methodText: 'Basic' });
+  assert.ok(preview.tagChanges >= 2, `preview counts UN PHI tags (${preview.tagChanges})`);
+  assert.deepEqual(preview.unsafePhiTags, []);
+
+  store.applyAnonymization(rules, { markDeidentified: true, methodText: 'Basic' });
+  assert.equal(pn.vr, 'PN');
+  assert.equal(pn.isBinary, false);
+  assert.equal(pn.value, 'ANONYMOUS');
+  assert.equal(birth.vr, 'DA');
+  assert.equal(birth.value, '');
+  assert.equal(doc.datasetNodes.find((n) => n.tag === '00120062')?.value, 'YES');
+
+  const reopened = await parseDicomBuffer(await writeDicomDocument(doc), 'un.dcm');
+  const reopenedPn = patientName(reopened);
+  assert.equal(reopenedPn.vr, 'PN');
+  assert.equal(reopenedPn.value, 'ANONYMOUS');
+
+  store.undo();
+  assert.equal(pn.vr, 'UN');
+  assert.equal(pn.isBinary, true);
+  assert.equal(pn.rawBytes, originalRaw);
+  assert.equal(pn.status, 'unchanged');
+  const restored = await parseDicomBuffer(await writeDicomDocument(doc), 'un.dcm');
+  assert.deepEqual(Array.from(patientName(restored).rawBytes), Array.from(originalRaw));
+});
+
+test('anonymization reports unhandled binary PHI tags and refuses PatientIdentityRemoved=YES', async () => {
+  const doc = await parseDicomBuffer(await generateSampleDicomBuffer(), 'unsafe.dcm');
+  const store = new AppStore();
+  store.loadDocument(doc);
+  const pn = patientName(doc);
+  // A targeted PHI tag held as an opaque non-UN binary VR cannot be re-encoded safely.
+  Object.assign(pn, { vr: 'OB', isBinary: true, value: '[Binary OB: 8 B]', originalValue: '[Binary OB: 8 B]' });
+  const rules = [{ tag: '00100010', action: 'replace', replacement: 'ANONYMOUS' }];
+  const opts = { markDeidentified: true, methodText: 'Basic' };
+
+  const preview = store.previewAnonymization(rules, opts);
+  assert.deepEqual(preview.unsafePhiTags, [pn.formattedTag]);
+  assert.equal(preview.deidentifiedBlocked, true);
+
+  store.applyAnonymization(rules, opts);
+  assert.deepEqual(store.lastAnonymizeUnsafePhiTags, [pn.formattedTag]);
+  assert.equal(doc.datasetNodes.some((n) => n.tag === '00120062' && n.status !== 'deleted'), false);
+  assert.equal(pn.value, '[Binary OB: 8 B]');
+
+  const other = await parseDicomBuffer(await generateSampleDicomBuffer(), 'other.dcm');
+  store.loadDocument(other, null, { append: true });
+  const res = await store.applyAnonymizationAllFiles(rules, opts);
+  assert.equal(res.unsafePhiFiles, 1);
+  assert.deepEqual(res.unsafePhiTags, [pn.formattedTag]);
+  assert.equal(other.datasetNodes.find((n) => n.tag === '00120062')?.value, 'YES');
+});
+
+test('anonymize modal shows unsafe PHI, starts with exact Basic options, and warns when Private tags are kept', async (tc) => {
+  setLang('en');
+  installFakeBrowser(tc);
+  const doc = await docWithExplicitUn(['00100010']);
+  const store = new AppStore();
+  store.loadDocument(doc);
+  const { root, modal } = openModalManager(store);
+  modal.openAnonymize();
+
+  const optionState = () => ({
+    markDeid: root.querySelector('#anon-mark-deid').checked,
+    strip: root.querySelector('#anon-strip-private').checked,
+    regen: root.querySelector('#anon-regen-uid').checked,
+    shift: root.querySelector('#anon-shift-dates').checked,
+    days: root.querySelector('#anon-date-days').value,
+    checks: root.querySelectorAll('[data-anon-check]').map((cb) => cb.checked),
+  });
+  const initial = optionState();
+  assert.equal(initial.strip, true);
+  assert.equal(initial.regen, true);
+  root.querySelector('[data-anon-profile="basic"]').click();
+  assert.deepEqual(optionState(), initial);
+
+  // The UN-encoded PatientName shows its placeholder instead of "missing".
+  assert.match(root.innerHTML, /\[Binary UN:/);
+  assert.equal(root.querySelector('#anon-private-warn').classList.contains('hidden'), true);
+  assert.equal(root.querySelector('#anon-unsafe-phi').classList.contains('hidden'), true);
+
+  root.querySelector('[data-anon-profile="teaching"]').click();
+  assert.equal(root.querySelector('#anon-strip-private').checked, false);
+  assert.equal(root.querySelector('#anon-private-warn').classList.contains('hidden'), false);
+  assert.equal(t('modalAnonPrivateKeptWarn').includes('PHI'), true);
+
+  // An opaque OB PatientName is surfaced in the preview as unhandled.
+  const pn = patientName(doc);
+  Object.assign(pn, { vr: 'OB', value: '[Binary OB: 8 B]', originalValue: '[Binary OB: 8 B]' });
+  modal.openAnonymize();
+  const unsafe = root.querySelector('#anon-unsafe-phi');
+  assert.equal(unsafe.classList.contains('hidden'), false);
+  assert.match(root.querySelector('#anon-unsafe-phi-text').textContent, /\(0010,0010\)/);
+});
+
+test('deleted tag cannot be restored next to a same-tag node added with another VR (store and Diff modal)', async (tc) => {
+  setLang('en');
+  installFakeBrowser(tc);
+  const doc = await parseDicomBuffer(await generateSampleDicomBuffer(), 'dup.dcm');
+  const store = new AppStore();
+  store.loadDocument(doc);
+  const pn = patientName(doc);
+  store.toggleDeleteNode(pn.id);
+  const { node: added } = store.addTag({ group: 0x0010, element: 0x0010, vr: 'LO', value: 'OTHER' });
+  assert.notEqual(added, pn);
+  const activeCount = () => doc.datasetNodes.filter((n) => n.tag === '00100010' && n.status !== 'deleted').length;
+  assert.equal(activeCount(), 1);
+
+  assert.deepEqual(store.revertNode(pn.id), { blocked: 'duplicate' });
+  assert.deepEqual(store.toggleDeleteNode(pn.id), { blocked: 'duplicate' });
+  assert.equal(pn.status, 'deleted');
+  assert.equal(activeCount(), 1);
+
+  const toasts = [];
+  const { root, modal } = openModalManager(store, { onToast: (msg, type) => toasts.push([msg, type]) });
+  modal.openDiff();
+  const revertBtn = root.querySelector(`[data-diff-revert="${pn.id}"]`);
+  assert.ok(revertBtn);
+  assert.equal(revertBtn.disabled, true);
+  revertBtn.click();
+  assert.equal(pn.status, 'deleted');
+  assert.equal(activeCount(), 1);
+  assert.equal(toasts.length, 1);
+  assert.match(toasts[0][0], /\(0010,0010\)/);
+
+  // Once the replacement is gone the original deletion can be undone again.
+  store.revertNode(added.id);
+  assert.equal(store.revertNode(pn.id), undefined);
+  assert.equal(pn.status, 'unchanged');
+  assert.equal(activeCount(), 1);
+});
+
+test('(0002,0002) is read-only while synced from (0008,0016) and stays editable for DICOMDIR', async () => {
+  const { getReadOnlyTagMessage, isMediaStorageSopClassSynced } = await import('../src/state/store.js');
+  setLang('en');
+  const doc = await parseDicomBuffer(await generateSampleDicomBuffer(), 'ro.dcm');
+  const store = new AppStore();
+  store.loadDocument(doc);
+  const meta = doc.metaNodes.find((n) => n.tag === '00020002');
+  assert.equal(getReadOnlyTagMessage('00020002', doc), 'mediaStorageSopClassReadOnly');
+  assert.equal(getReadOnlyTagMessage('00020002'), 'mediaStorageSopClassReadOnly');
+  assert.ok(t('mediaStorageSopClassReadOnly').includes('(0008,0016)'));
+  assert.equal(canEditNodeValue(meta), false);
+  assert.equal(store.updateNodeValue(meta.id, '1.2.3'), false);
+  store.toggleDeleteNode(meta.id);
+  assert.equal(meta.status, 'unchanged');
+
+  // Without a dataset SOP Class UID the writer keeps (0002,0002), so it stays editable.
+  const cls = doc.datasetNodes.find((n) => n.tag === '00080016');
+  store.toggleDeleteNode(cls.id);
+  assert.equal(isMediaStorageSopClassSynced(doc), false);
+  assert.equal(getReadOnlyTagMessage('00020002', doc), null);
+  store.undo();
+  assert.equal(isMediaStorageSopClassSynced(doc), true);
+
+  const dicomDir = {
+    hasPart10Header: true,
+    metaNodes: [{ tag: '00020002', value: '1.2.840.10008.1.3.10', originalValue: '1.2.840.10008.1.3.10' }],
+    datasetNodes: [],
+  };
+  assert.equal(getReadOnlyTagMessage('00020002', dicomDir), null);
+  assert.equal(getReadOnlyTagMessage('00020002', null), null);
+});
+
+test('UID regeneration keeps standard/external reference OIDs such as CodingSchemeUID and MappingResourceUID', async () => {
+  const { isPreservedUidNode } = await import('../src/state/store.js');
+  const doc = await parseDicomBuffer(await generateSampleDicomBuffer(), 'oid.dcm');
+  const store = new AppStore();
+  store.loadDocument(doc);
+  const coding = store.addTag({ group: 0x0008, element: 0x010c, vr: 'UI', value: '2.16.840.1.113883.6.96' }).node;
+  const mapping = store.addTag({ group: 0x0008, element: 0x0118, vr: 'UI', value: '2.16.840.1.113883.3.1937' }).node;
+  const study = doc.datasetNodes.find((n) => n.tag === '0020000D');
+  const studyBefore = study.value;
+  store.applyAnonymization([], { regenerateUids: true });
+  assert.equal(coding.value, '2.16.840.1.113883.6.96');
+  assert.equal(mapping.value, '2.16.840.1.113883.3.1937');
+  assert.notEqual(study.value, studyBefore);
+  assert.equal(isPreservedUidNode({ tag: '00080117', keyword: 'ContextUID' }), true);
+  assert.equal(isPreservedUidNode({ tag: '00081155', keyword: 'ReferencedSOPInstanceUID' }), false);
+});
+
+function installFakeBrowser(t, winProps = {}) {
+  const downloads = [];
+  const fakeWin = { isSecureContext: true, confirm: () => true, addEventListener() {}, ...winProps };
+  const fakeDoc = {
+    body: { appendChild() {} },
+    addEventListener() {},
+    createElement: () => {
+      const a = { click() { downloads.push(a.download); }, remove() {} };
+      return a;
+    },
+  };
+  const prevWin = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: fakeWin });
+  Object.defineProperty(globalThis, 'document', { configurable: true, writable: true, value: fakeDoc });
+  t.mock.method(URL, 'createObjectURL', () => 'blob:test');
+  t.mock.method(URL, 'revokeObjectURL', () => {});
+  t.mock.method(console, 'error', () => {});
+  t.mock.method(console, 'warn', () => {});
+  t.after(() => {
+    if (prevWin) Object.defineProperty(globalThis, 'window', prevWin);
+    else delete globalThis.window;
+    if (prevDoc) Object.defineProperty(globalThis, 'document', prevDoc);
+    else delete globalThis.document;
+  });
+  return { fakeWin, downloads };
+}
+
+function makeFileIo(store, toasts = []) {
+  return createFileIoController({
+    store,
+    modals: { openFileError() {} },
+    fileInput: { addEventListener() {} },
+    dragOverlay: { classList: { add() {}, remove() {} } },
+    showToast: (msg, type) => toasts.push([msg, type]),
+  });
+}
+
+function fakeFileHandle(name, sink) {
+  return {
+    name,
+    async createWritable() {
+      return { async write(data) { sink.push(data); }, async close() {}, async abort() {} };
+    },
+  };
+}
+
+for (const [label, winProps] of [
+  ['picker unsupported', {}],
+  ['picker SecurityError', {
+    showSaveFilePicker: async () => { throw Object.assign(new Error('blocked'), { name: 'SecurityError' }); },
+  }],
+]) {
+  test(`Save As download fallback (${label}) keeps dirty state and detaches the original handle`, async (tc) => {
+    setLang('en');
+    const { downloads } = installFakeBrowser(tc, winProps);
+    const doc = await parseDicomBuffer(await generateSampleDicomBuffer(), 'orig.dcm');
+    const store = new AppStore();
+    const originalWrites = [];
+    store.loadDocument(doc, fakeFileHandle('orig.dcm', originalWrites));
+    store.updateNodeValue(patientName(doc).id, 'EDITED');
+    const toasts = [];
+    const fileIo = makeFileIo(store, toasts);
+
+    await fileIo.saveDocumentAs();
+    assert.deepEqual(downloads, ['orig_edited.dcm']);
+    assert.equal(countDocChanges(doc), 1);
+    assert.equal(store.canUndo(), true);
+    assert.equal(store.fileHandle, null);
+    assert.equal(store.getActiveEntry().fileHandle, null);
+    assert.ok(toasts.some(([msg]) => msg === t('toastDownloadUnconfirmed')));
+
+    // The next Save no longer targets the original file.
+    await fileIo.saveDocumentDirect();
+    assert.equal(originalWrites.length, 0);
+    assert.equal(downloads.length, 2);
+    assert.equal(countDocChanges(doc), 1);
+  });
+}
+
+test('Save As picker offers .dcm (default) and .dicom extensions', async (t) => {
+  const { SAVE_PICKER_TYPES } = await import('../src/io/fileIo.js');
+  let pickerOpts = null;
+  const written = [];
+  installFakeBrowser(t, {
+    showSaveFilePicker: async (opts) => { pickerOpts = opts; return fakeFileHandle('picked.dicom', written); },
+  });
+  const doc = await parseDicomBuffer(await generateSampleDicomBuffer(), 'ext.dcm');
+  const store = new AppStore();
+  store.loadDocument(doc);
+  store.updateNodeValue(patientName(doc).id, 'EDITED');
+  await makeFileIo(store).saveDocumentAs();
+  assert.equal(pickerOpts.suggestedName, 'ext_edited.dcm');
+  assert.deepEqual(pickerOpts.types, SAVE_PICKER_TYPES);
+  assert.deepEqual(SAVE_PICKER_TYPES[0].accept['application/dicom'], ['.dcm', '.dicom']);
+  assert.equal(written.length, 1);
+  assert.equal(countDocChanges(doc), 0);
+  assert.equal(store.getActiveEntry().name, 'picked.dicom');
+});
+
+async function storeWithOneBrokenFile() {
+  const bytes = await generateSampleDicomBuffer();
+  const store = new AppStore();
+  const good = await parseDicomBuffer(bytes, 'good.dcm');
+  store.loadDocument(good);
+  const bad = await parseDicomBuffer(bytes, 'bad.dcm');
+  store.loadDocument(bad, null, { append: true });
+  // Non-ASCII text without SpecificCharacterSet makes this one file fail to serialize.
+  bad.datasetNodes = bad.datasetNodes.filter((n) => n.tag !== '00080005');
+  store.updateNodeValue(patientName(bad).id, '한글');
+  const good2 = await parseDicomBuffer(bytes, 'good2.dcm');
+  store.loadDocument(good2, null, { append: true });
+  return store;
+}
+
+test('ZIP batch save keeps going past a failing file and reports successes and failures with reasons', async (t) => {
+  setLang('en');
+  const { downloads } = installFakeBrowser(t);
+  const store = await storeWithOneBrokenFile();
+  const toasts = [];
+  const res = await makeFileIo(store, toasts).saveAllAsZip();
+  assert.deepEqual(res.written, ['good.dcm', 'good2.dcm']);
+  assert.equal(res.failures.length, 1);
+  assert.equal(res.failures[0].name, 'bad.dcm');
+  assert.ok(res.failures[0].reason.length > 0);
+  assert.deepEqual(downloads, ['dicom_edited_batch.zip']);
+  const failToast = toasts.find(([, type]) => type === 'error');
+  assert.ok(failToast && failToast[0].includes('bad.dcm') && failToast[0].includes(res.failures[0].reason));
+  assert.ok(toasts.some(([msg, type]) => type === 'ok' && msg.includes('2')));
+});
+
+test('folder batch save isolates per-file serialization and write failures', async (t) => {
+  setLang('en');
+  const written = new Map();
+  const dirHandle = {
+    name: 'out',
+    async getDirectoryHandle() { return dirHandle; },
+    async getFileHandle(name, opts = {}) {
+      if (!opts.create) throw Object.assign(new Error('nf'), { name: 'NotFoundError' });
+      return {
+        name,
+        async createWritable() {
+          if (name === 'good2.dcm') throw new Error('Disk full');
+          let buf = null;
+          return { async write(d) { buf = d; }, async close() { written.set(name, buf); }, async abort() {} };
+        },
+      };
+    },
+  };
+  installFakeBrowser(t, { showDirectoryPicker: async () => dirHandle });
+  const store = await storeWithOneBrokenFile();
+  const toasts = [];
+  const res = await makeFileIo(store, toasts).saveAllToFolder();
+  assert.deepEqual(res.written, ['good.dcm']);
+  assert.deepEqual(res.failures.map((f) => f.name), ['bad.dcm', 'good2.dcm']);
+  assert.equal(res.failures[1].reason, 'Disk full');
+  assert.deepEqual([...written.keys()], ['good.dcm']);
+  const failToast = toasts.find(([, type]) => type === 'error');
+  assert.ok(failToast[0].includes('2') && failToast[0].includes('Disk full'));
+  assert.ok(toasts.some(([msg, type]) => type === 'ok' && msg.includes('"out"')));
+});

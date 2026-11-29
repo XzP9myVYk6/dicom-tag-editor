@@ -53,6 +53,23 @@ async function isSameFile(entry, item) {
   }
 }
 
+// UIDs that name standard/external definitions (classes, transfer syntaxes, coding schemes, mapping
+// resources, context groups) rather than this instance; remapping them would break their meaning.
+const PRESERVED_UID_TAGS = new Set([
+  '00020010', '00020012', '0008010C', '0008010D', '00080117', '00080118', '00041510', '00041512',
+]);
+const PRESERVED_UID_KEYWORD_RE =
+  /SOPClass|ClassUID|TransferSyntaxUID|CodingSchemeUID|MappingResourceUID|ContextUID|ContextGroupExtensionCreatorUID/;
+
+export function isPreservedUidNode(node) {
+  return PRESERVED_UID_TAGS.has(node?.tag) || PRESERVED_UID_KEYWORD_RE.test(node?.keyword || '');
+}
+
+// Text VRs an Explicit UN element may safely be re-encoded into when its dictionary VR is known.
+const TEXT_REENCODE_VRS = new Set([
+  'AE', 'AS', 'CS', 'DA', 'DS', 'DT', 'IS', 'LO', 'LT', 'PN', 'SH', 'ST', 'TM', 'UC', 'UI', 'UR', 'UT',
+]);
+
 const MAX_AUTO_EXPAND_ITEMS = 40;
 const MAX_AUTO_EXPAND_PER_SEQ = 20;
 const UNDO_COALESCE_MS = 800;
@@ -123,22 +140,51 @@ function safeStorageSet(key, value) {
   }
 }
 
-export function getReadOnlyTagMessage(tag) {
+const DICOMDIR_SOP_CLASS = '1.2.840.10008.1.3.10';
+
+// Document whose context decides doc-dependent read-only rules for callers that only pass a tag
+// (tree/inspector render the active document). Store methods pass their document explicitly.
+let readOnlyContextDoc = null;
+
+/**
+ * True when the writer will overwrite (0002,0002) from the dataset SOP Class UID (0008,0016) on save.
+ * DICOMDIR and files without a non-empty (0008,0016) keep their own Media Storage SOP Class UID.
+ */
+export function isMediaStorageSopClassSynced(doc) {
+  if (!doc?.hasPart10Header) return false;
+  const cls = (doc.datasetNodes || []).find((n) => n.tag === '00080016' && n.status !== 'deleted');
+  const mainClass = String(cls?.value || '').trim();
+  if (!mainClass || mainClass === DICOMDIR_SOP_CLASS) return false;
+  const meta = (doc.metaNodes || []).find((n) => n.tag === '00020002');
+  return ![meta?.value, meta?.originalValue].some((v) => String(v || '').trim() === DICOMDIR_SOP_CLASS);
+}
+
+export function getReadOnlyTagMessage(tag, doc = readOnlyContextDoc) {
   if (tag === '00020000') return 'fileMetaGroupLengthReadOnly';
   if (tag === '00020010') return 'transferSyntaxReadOnly';
   if (tag === '00020003') return 'mediaStorageSopReadOnly';
+  if (tag === '00020002' && isMediaStorageSopClassSynced(doc)) return 'mediaStorageSopClassReadOnly';
   if (String(tag || '').toUpperCase().startsWith('FFFE')) return 'delimiterTagReadOnly';
   return null;
 }
 
-export function canEditNodeValue(node, info = null) {
+export function canEditNodeValue(node, info = null, doc = readOnlyContextDoc) {
   return (
     !node.isSequence &&
     !node.isBinary &&
     node.status !== 'deleted' &&
     !info?.ancestorDeleted &&
-    !getReadOnlyTagMessage(node.tag)
+    !getReadOnlyTagMessage(node.tag, doc)
   );
+}
+
+/**
+ * Restoring a deleted node is unsafe when the same level already holds an active node for the same
+ * tag (whatever its VR): the writer would emit a duplicate element. Shared by every restore path.
+ */
+export function canRestoreDeletedNode(node, parentList) {
+  if (!node || node.status !== 'deleted') return true;
+  return !(parentList || []).some((n) => n !== node && n.tag === node.tag && n.status !== 'deleted');
 }
 
 export class AppStore {
@@ -170,7 +216,7 @@ export class AppStore {
     this._userPrefPixelOpen = true;
     this.showFileList = false;
     this._userToggledFileList = false;
-    this.viewMode = 'tree'; // 'tree' | 'sr' | 'raw' | 'compare'
+    this.viewMode = 'tree'; // 'tree' | 'pixel' | 'sr' | 'raw' | 'compare'
     this.compareFileAId = null;
     this.compareFileBId = null;
     this.mobileTab = 'tree'; // 'files' | 'tree' | 'inspector' | 'pixel'
@@ -189,6 +235,7 @@ export class AppStore {
     this._pendingParses = new WeakMap();
     this.anonymizing = false;
     this.lastAnonymizeDateSkips = 0;
+    this.lastAnonymizeUnsafePhiTags = [];
     this._batchEditing = false;
     this.lastEditedNodeId = null;
   }
@@ -388,6 +435,7 @@ export class AppStore {
     }
     this.activeFileId = entry ? entry.id : null;
     this.doc = entry ? entry.doc : null;
+    readOnlyContextDoc = this.doc;
     this.fileHandle = entry ? entry.fileHandle : null;
     this.selectedId = entry ? entry.selectedId : null;
     this.expandedIds = entry ? entry.expandedIds : new Set(['__meta__', '__main__']);
@@ -698,7 +746,7 @@ export class AppStore {
     this.files = [];
     this.showFileList = false;
     this._userToggledFileList = false;
-    this.viewMode = 'tree'; // 'tree' | 'sr' | 'raw' | 'compare'
+    this.viewMode = 'tree'; // 'tree' | 'pixel' | 'sr' | 'raw' | 'compare'
     this.compareFileAId = null;
     this.compareFileBId = null;
     this.searchQuery = '';
@@ -1047,7 +1095,8 @@ export class AppStore {
   }
 
   // Mirror an edited SOP Class UID (0008,0016) into (0002,0002) like the writer does on save, so the
-  // editor and QA don't show a stale mismatch. A direct edit of (0002,0002) is left alone.
+  // editor and QA don't show a stale mismatch. (0002,0002) is read-only while it is synced this way
+  // (see isMediaStorageSopClassSynced); DICOMDIR / no-(0008,0016) files keep their own value.
   _syncMediaStorageSopClassUid(doc) {
     const metaNode = doc.metaNodes.find((n) => n.tag === '00020002');
     if (!metaNode) return;
@@ -1136,7 +1185,7 @@ export class AppStore {
   updateNodeValue(nodeId, newValue, { coalesce = false } = {}) {
     if (this.isBusy) return false;
     const info = this.findNodeInfo(nodeId);
-    if (!info || info.isSeqItem || !canEditNodeValue(info.node, info)) return false;
+    if (!info || info.isSeqItem || !canEditNodeValue(info.node, info, this.doc)) return false;
 
     const node = info.node;
     if (node.value === newValue) return false;
@@ -1186,8 +1235,9 @@ export class AppStore {
   revertNode(nodeId) {
     if (this.isBusy) return;
     const info = this.findNodeInfo(nodeId);
-    if (!info || info.isSeqItem || info.ancestorDeleted || getReadOnlyTagMessage(info.node.tag)) return;
+    if (!info || info.isSeqItem || info.ancestorDeleted || getReadOnlyTagMessage(info.node.tag, this.doc)) return;
     const node = info.node;
+    if (!canRestoreDeletedNode(node, info.parentList)) return { blocked: 'duplicate' };
 
     if (node.status === 'added') {
       const { parentList } = info;
@@ -1257,7 +1307,7 @@ export class AppStore {
     const info = this.findNodeInfo(nodeId);
     if (!info || info.isSeqItem || info.ancestorDeleted) return;
     const node = info.node;
-    if (getReadOnlyTagMessage(node.tag)) return;
+    if (getReadOnlyTagMessage(node.tag, this.doc)) return;
 
     if (node.status === 'added') {
       this.revertNode(nodeId);
@@ -1266,12 +1316,7 @@ export class AppStore {
 
     const { parentList } = info;
     const prevStatus = node.status;
-    if (
-      prevStatus === 'deleted' &&
-      parentList.some((n) => n !== node && n.tag === node.tag && n.status !== 'deleted')
-    ) {
-      return;
-    }
+    if (!canRestoreDeletedNode(node, parentList)) return { blocked: 'duplicate' };
     const deleting = prevStatus !== 'deleted';
     const restoreNode = () => this._restoreNode(node, parentList);
     const deleteNode = () => this._deleteNode(node, parentList);
@@ -1287,7 +1332,7 @@ export class AppStore {
   addTag({ group, element, vr, value, targetList = null, targetSection = null }) {
     if (!this.doc || this.isBusy) return null;
     const hex = tagHex(group, element);
-    if (getReadOnlyTagMessage(hex)) return { locked: true };
+    if (getReadOnlyTagMessage(hex, this.doc)) return { locked: true };
     if (targetList && group === 0x0002) {
       return { invalidLocation: 'metaTagInSequenceErr' };
     }
@@ -1542,6 +1587,7 @@ export class AppStore {
     const snapshots = [];
     const removedNodes = [];
     const restoredDeletes = [];
+    const unsafePhiTags = [];
     const scrubFileMeta = doc.hasPart10Header && (
       ruleMap.size > 0 || markDeidentified || stripPrivate || regenerateUids || (shiftDates && dateShiftDays)
     );
@@ -1574,7 +1620,7 @@ export class AppStore {
         }
 
         const rule = ruleMap.get(n.tag);
-        if (rule && rule.action === 'remove' && !getReadOnlyTagMessage(n.tag)) {
+        if (rule && rule.action === 'remove' && !getReadOnlyTagMessage(n.tag, doc)) {
           removedNodes.push({ node: n, parentList: nodes });
           continue;
         }
@@ -1583,7 +1629,28 @@ export class AppStore {
           for (const item of n.items || []) walk(item.children);
           continue;
         }
-        if (n.isBinary || getReadOnlyTagMessage(n.tag)) continue;
+        if (getReadOnlyTagMessage(n.tag, doc)) continue;
+        if (n.isBinary) {
+          // A targeted PHI tag stored as Explicit UN must not be skipped silently: re-encode it with its
+          // known text dictionary VR, or report it as unhandled so the file is not marked de-identified.
+          if (!rule) continue;
+          const dictVr = lookupTag(n.group, n.element).vr;
+          if (n.vr === 'UN' && n.tag !== '7FE00010' && TEXT_REENCODE_VRS.has(dictVr)) {
+            const nextValue = rule.action === 'empty' ? '' : rule.replacement;
+            snapshots.push({
+              node: n,
+              prevValue: n.value,
+              nextValue,
+              reencode: {
+                prev: { vr: n.vr, isBinary: true, rawBytes: n.rawBytes, encodedVr: n.encodedVr, rawCharset: n.rawCharset },
+                next: { vr: dictVr, isBinary: false, rawBytes: null, encodedVr: undefined, rawCharset: undefined },
+              },
+            });
+          } else {
+            unsafePhiTags.push(n.formattedTag || n.tag);
+          }
+          continue;
+        }
 
         let nextVal = rule
           ? rule.action === 'empty'
@@ -1593,8 +1660,7 @@ export class AppStore {
         let isDateShift = false;
         let isUidChange = false;
 
-        const isClassUid = n.keyword?.includes('SOPClass') || n.tag === '00020012';
-        if (regenerateUids && !rule && !isClassUid && n.vr === 'UI' && n.value) {
+        if (regenerateUids && !rule && !isPreservedUidNode(n) && n.vr === 'UI' && n.value) {
           const remapped = String(n.value)
             .split('\\')
             .map(mapSingleUid)
@@ -1685,7 +1751,9 @@ export class AppStore {
       });
     };
 
-    if (markDeidentified) {
+    // PatientIdentityRemoved=YES would be a false claim while a targeted PHI tag stays unhandled.
+    const deidentifiedBlocked = markDeidentified && unsafePhiTags.length > 0;
+    if (markDeidentified && !deidentifiedBlocked) {
       upsertRootTag(0x0012, 0x0062, '00120062', 'CS', 'YES');
       const cleanMethod = truncateAtWordBoundary(methodText, 64);
       if (cleanMethod) {
@@ -1695,29 +1763,42 @@ export class AppStore {
 
     const tagChanges = snapshots.length + removedNodes.length + restoredDeletes.length + addedNodes.length;
     const prevDeidentified = Boolean(doc.deidentified);
-    const changeCount = tagChanges || Number(markDeidentified && doc.hasPart10Header && !prevDeidentified);
-    if (changeCount === 0) return null;
+    const changeCount = tagChanges ||
+      Number(markDeidentified && !deidentifiedBlocked && doc.hasPart10Header && !prevDeidentified);
+    const breakdown = {
+      tagChanges: tagChanges - dateShiftCount - uidChangeCount - privateDeleteCount,
+      dateShifts: dateShiftCount,
+      privateDeletes: privateDeleteCount,
+      uidChanges: uidChangeCount,
+      totalChanges: changeCount,
+      unsafePhiTags,
+      deidentifiedBlocked,
+    };
+    if (changeCount === 0) return unsafePhiTags.length > 0 ? { changeCount, breakdown, cmd: null } : null;
     const setDeidentified = (value) => {
       if (!this._savedDeidentified.has(doc)) this._savedDeidentified.set(doc, prevDeidentified);
       doc.deidentified = value;
       doc.deidentificationChanged = doc.hasPart10Header && value !== this._savedDeidentified.get(doc);
     };
 
+    const applyEncoding = (node, enc) => {
+      node.vr = enc.vr;
+      node.isBinary = enc.isBinary;
+      node.rawBytes = enc.rawBytes;
+      node.encodedVr = enc.encodedVr;
+      node.rawCharset = enc.rawCharset;
+    };
+
     return {
       changeCount,
-      breakdown: {
-        tagChanges: tagChanges - dateShiftCount - uidChangeCount - privateDeleteCount,
-        dateShifts: dateShiftCount,
-        privateDeletes: privateDeleteCount,
-        uidChanges: uidChangeCount,
-        totalChanges: changeCount,
-      },
+      breakdown,
       cmd: {
         label: 'Batch Anonymize',
         affectsPixel: snapshots.some(({ node }) => this._isPixelDisplayTag(node.tag)) ||
           removedNodes.some(({ node }) => this._isPixelDisplayTag(node.tag)),
         redo: () => {
           for (const s of snapshots) {
+            if (s.reencode) applyEncoding(s.node, s.reencode.next);
             s.node.value = s.nextValue;
             s.node.status = s.node.status === 'added'
               ? 'added'
@@ -1751,13 +1832,16 @@ export class AppStore {
         },
         undo: () => {
           for (const s of snapshots) {
+            if (s.reencode) applyEncoding(s.node, s.reencode.prev);
             s.node.value = s.prevValue;
             s.node.status = s.node.status === 'added'
               ? 'added'
               : s.prevValue === s.node.originalValue
                 ? 'unchanged'
                 : 'modified';
-            s.node.validation = validateVrValue(s.node.vr, s.prevValue, s.node.tag);
+            s.node.validation = s.node.isBinary
+              ? { valid: true, severity: 'ok', messages: [] }
+              : validateVrValue(s.node.vr, s.prevValue, s.node.tag);
           }
           for (const r of restoredDeletes) {
             r.node.value = r.prevValue;
@@ -1787,20 +1871,24 @@ export class AppStore {
   }
 
   previewAnonymization(rules, opts = {}) {
-    if (!this.doc) {
-      return { tagChanges: 0, dateShifts: 0, privateDeletes: 0, uidChanges: 0, totalChanges: 0 };
-    }
+    const empty = {
+      tagChanges: 0, dateShifts: 0, privateDeletes: 0, uidChanges: 0, totalChanges: 0,
+      unsafePhiTags: [], deidentifiedBlocked: false,
+    };
+    if (!this.doc) return empty;
     const built = this._buildAnonymizeCommandForDoc(this.doc, rules, opts);
-    return built?.breakdown || { tagChanges: 0, dateShifts: 0, privateDeletes: 0, uidChanges: 0, totalChanges: 0 };
+    return built?.breakdown || empty;
   }
 
   applyAnonymization(rules, opts = {}) {
     this.lastAnonymizeDateSkips = 0;
+    this.lastAnonymizeUnsafePhiTags = [];
     if (!this.doc || this.isBusy) return 0;
     let dateSkips = 0;
     const built = this._buildAnonymizeCommandForDoc(this.doc, rules, { ...opts, onDateSkipped: () => dateSkips++ });
     this.lastAnonymizeDateSkips = dateSkips;
-    if (!built) return 0;
+    this.lastAnonymizeUnsafePhiTags = built?.breakdown.unsafePhiTags || [];
+    if (!built?.cmd) return 0;
     this._executeCommand(built.cmd);
     return built.changeCount;
   }
@@ -1809,7 +1897,9 @@ export class AppStore {
    * Apply anonymization across ALL open files (preserving Study/Series/Reference UID consistency).
    */
   async applyAnonymizationAllFiles(rules, opts = {}) {
-    if (this.isBusy) return { affectedFiles: 0, totalChanges: 0, skippedFiles: 0, dateSkips: 0 };
+    if (this.isBusy) {
+      return { affectedFiles: 0, totalChanges: 0, skippedFiles: 0, dateSkips: 0, unsafePhiFiles: 0, unsafePhiTags: [] };
+    }
     this._saveActiveSnapshot();
     this.anonymizing = true;
     try {
@@ -1835,8 +1925,14 @@ export class AppStore {
       }));
       let affectedFiles = 0;
       let totalChanges = 0;
+      let unsafePhiFiles = 0;
+      const unsafeTagSet = new Set();
       for (const { entry, built } of edits) {
-        if (!built) continue;
+        if (built?.breakdown.unsafePhiTags.length) {
+          unsafePhiFiles++;
+          for (const tag of built.breakdown.unsafePhiTags) unsafeTagSet.add(tag);
+        }
+        if (!built?.cmd) continue;
         built.cmd.redo();
         this._noteEdit(entry.doc);
         entry.undoStack.push(built.cmd);
@@ -1853,7 +1949,7 @@ export class AppStore {
       const active = this.getActiveEntry();
       if (active) this._bindEntryToActive(active);
       this.lastEditedNodeId = null;
-      return { affectedFiles, totalChanges, skippedFiles, dateSkips };
+      return { affectedFiles, totalChanges, skippedFiles, dateSkips, unsafePhiFiles, unsafePhiTags: [...unsafeTagSet] };
     } finally {
       this.anonymizing = false;
       this.emit('edit');
@@ -1866,7 +1962,8 @@ export class AppStore {
    */
   async batchEditAcrossFiles({ group, element, vr, value, mode }) {
     const hex = tagHex(group, element);
-    if (getReadOnlyTagMessage(hex)) return { affectedFiles: 0, locked: true };
+    // Doc-independent read-only tags are refused up front; doc-dependent ones are checked per file.
+    if (getReadOnlyTagMessage(hex, null)) return { affectedFiles: 0, locked: true };
     if (this.isBusy) return { affectedFiles: 0 };
     this._saveActiveSnapshot();
     const dict = lookupTag(group, element);
@@ -1882,6 +1979,7 @@ export class AppStore {
           const doc = await this.ensureEntryParsed(entry);
           if (!this.files.includes(entry)) continue;
           if (isMeta && !doc.hasPart10Header) continue;
+          if (getReadOnlyTagMessage(hex, doc)) continue;
           const list = isMeta ? doc.metaNodes : doc.datasetNodes;
           const existing = list.find((n) => n.tag === hex && n.status !== 'deleted');
           const deletedExisting = !existing && mode === 'set'
@@ -2065,6 +2163,18 @@ export class AppStore {
     walk(this.doc.metaNodes, 'Meta');
     walk(this.doc.datasetNodes, '');
     return stats;
+  }
+
+  /**
+   * Forget an entry's original file handle without touching its dirty baseline. Used when Save As
+   * falls back to a browser download: the edits now live elsewhere, so a later Save must not
+   * silently overwrite the original file, yet the download is not a confirmed write either.
+   */
+  detachFileHandle(doc) {
+    const entry = this.files.find((item) => item.doc === doc);
+    if (!entry) return;
+    entry.fileHandle = null;
+    if (doc === this.doc) this.fileHandle = null;
   }
 
   markSaved(doc, revision, file = null) {

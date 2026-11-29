@@ -105,13 +105,16 @@ async function writeToFileHandle(handle, bytes) {
   }
 }
 
+export const SAVE_PICKER_TYPES = [
+  { description: 'DICOM File (.dcm, .dicom)', accept: { 'application/dicom': ['.dcm', '.dicom'] } },
+];
+
+// Returns null when the picker is unavailable or refused (e.g. SecurityError); the caller then falls
+// back to a browser download, whose completion cannot be confirmed.
 async function pickSaveFileHandle(suggestedName) {
   if (!window.isSecureContext || typeof window.showSaveFilePicker !== 'function') return null;
   try {
-    return await window.showSaveFilePicker({
-      suggestedName,
-      types: [{ description: 'DICOM File', accept: { 'application/dicom': ['.dcm'] } }],
-    });
+    return await window.showSaveFilePicker({ suggestedName, types: SAVE_PICKER_TYPES });
   } catch (err) {
     if (err.name === 'AbortError') throw err;
     return null;
@@ -204,7 +207,7 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
     saveInProgress = true;
     try {
       onBusyChange?.();
-      await task();
+      return await task();
     } catch (err) {
       if (err.name !== 'AbortError') {
         console.error(err);
@@ -216,21 +219,19 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
     }
   }
 
+  // Throws with the per-file reason; batch loops catch it so one bad file never aborts or vanishes.
   async function serializeEntryForBatch(entry) {
     let dataBytes = null;
     let outName = entry.name;
     if (!entry.doc) {
-      try {
-        const buffer = entry.arrayBuffer || await entry.sourceFile.arrayBuffer();
-        const parsed = await parseDicomBuffer(buffer, entry.name);
-        if (parsed.wasGzipped) {
-          dataBytes = await writeDicomDocument(parsed);
-          outName = entry.name.replace(/\.gz$/i, '');
-        } else {
-          dataBytes = new Uint8Array(buffer);
-        }
-      } catch {
-        return null;
+      const buffer = entry.arrayBuffer || await entry.sourceFile?.arrayBuffer();
+      if (!buffer) throw new Error('Source file is no longer available.');
+      const parsed = await parseDicomBuffer(buffer, entry.name);
+      if (parsed.wasGzipped) {
+        dataBytes = await writeDicomDocument(parsed);
+        outName = entry.name.replace(/\.gz$/i, '');
+      } else {
+        dataBytes = new Uint8Array(buffer);
       }
     }
     // If the file was opened while validation ran, export its live document.
@@ -240,6 +241,18 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
       if (doc.wasGzipped) outName = entry.name.replace(/\.gz$/i, '');
     }
     return { dataBytes, outName };
+  }
+
+  function batchFailure(entry, err) {
+    console.warn(`Batch save failed for ${entry.name}:`, err);
+    return { name: entry.name, reason: err?.message || String(err) };
+  }
+
+  function reportBatchFailures(failures) {
+    if (failures.length === 0) return;
+    const shown = failures.slice(0, 5).map((f) => `${f.name} (${f.reason})`).join('; ');
+    const more = failures.length > 5 ? ` +${failures.length - 5}` : '';
+    showToast(t('toastBatchSaveFailed', { count: failures.length, list: `${shown}${more}` }), 'error');
   }
 
   async function loadSelectedFileItems(items, { append = true } = {}) {
@@ -392,16 +405,19 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
       }
 
       const savedName = handle?.name || (handle && directHandle ? name : suggestedName);
-      if (!handle) downloadBlobBytes(bytes, 'application/dicom', savedName);
-      if (!writeFailed) {
-        const file = handle ? { handle, name: savedName, size: bytes.length } : null;
-        const isCurrent = store.markSaved(doc, revision, file);
-        const message = handle ? (directHandle ? 'toastSavedDirect' : 'toastSavedAs') : 'toastDownloadStart';
-        showToast(t(message, { name: savedName, bytes: bytes.length.toLocaleString() }), 'ok');
+      if (handle) {
+        const isCurrent = store.markSaved(doc, revision, { handle, name: savedName, size: bytes.length });
+        showToast(t(directHandle ? 'toastSavedDirect' : 'toastSavedAs', { name: savedName, bytes: bytes.length.toLocaleString() }), 'ok');
         if (!isCurrent) showToast(t('toastSavePending'), 'warn');
-      } else {
-        showToast(t('toastDownloadStart', { name: savedName, bytes: bytes.length.toLocaleString() }), 'info');
+        return;
       }
+      // Download fallback (no picker, SecurityError, or failed write): the browser may still cancel or
+      // block the download, so keep the dirty baseline. Save As also detaches the original handle so the
+      // next Save cannot silently overwrite the source file with these edits.
+      downloadBlobBytes(bytes, 'application/dicom', savedName);
+      if (!directHandle) store.detachFileHandle(doc);
+      showToast(t('toastDownloadStart', { name: savedName, bytes: bytes.length.toLocaleString() }), writeFailed ? 'info' : 'ok');
+      showToast(t('toastDownloadUnconfirmed'), 'info');
     });
   }
 
@@ -423,36 +439,35 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
       const dirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
       const usedPaths = new Set();
       const overwriteState = { decision: null };
-      let writtenCount = 0;
-      let skipped = 0;
+      const written = [];
+      const failures = [];
 
       for (const entry of files) {
-        const result = await serializeEntryForBatch(entry);
-        if (!result) {
-          skipped++;
-          continue;
+        try {
+          const result = await serializeEntryForBatch(entry);
+          const relPath = sanitizeRelativePath(result.outName);
+          const parts = relPath.split('/');
+          const baseFileName = parts.pop();
+          let targetDir = dirHandle;
+          for (const dirSeg of parts) {
+            targetDir = await targetDir.getDirectoryHandle(dirSeg, { create: true });
+          }
+          const finalFileName = await resolveTargetFileName(targetDir, relPath, baseFileName, usedPaths, overwriteState);
+          const fh = await targetDir.getFileHandle(finalFileName, { create: true });
+          await writeToFileHandle(fh, result.dataBytes);
+          written.push(entry.name);
+        } catch (err) {
+          failures.push(batchFailure(entry, err));
         }
-
-        const relPath = sanitizeRelativePath(result.outName);
-        const parts = relPath.split('/');
-        const baseFileName = parts.pop();
-        let targetDir = dirHandle;
-        for (const dirSeg of parts) {
-          targetDir = await targetDir.getDirectoryHandle(dirSeg, { create: true });
-        }
-        const finalFileName = await resolveTargetFileName(targetDir, relPath, baseFileName, usedPaths, overwriteState);
-        const fh = await targetDir.getFileHandle(finalFileName, { create: true });
-        await writeToFileHandle(fh, result.dataBytes);
-        writtenCount++;
       }
 
-      if (writtenCount === 0) {
+      reportBatchFailures(failures);
+      if (written.length === 0) {
         showToast(t('toastFolderNoDicom'), 'warn');
-        return;
+      } else {
+        showToast(t('toastFolderSaveDone', { count: written.length, dir: dirHandle.name || 'folder' }), 'ok');
       }
-
-      showToast(t('toastFolderSaveDone', { count: writtenCount, dir: dirHandle.name || 'folder' }), 'ok');
-      if (skipped) showToast(t('toastFolderSkipped', { count: skipped }), 'warn');
+      return { written, failures };
     });
   }
 
@@ -463,27 +478,30 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
 
     return runSave(async () => {
       const zipEntries = [];
-      let skipped = 0;
+      const written = [];
+      const failures = [];
 
       for (const entry of files) {
-        const result = await serializeEntryForBatch(entry);
-        if (!result) {
-          skipped++;
-          continue;
+        try {
+          const result = await serializeEntryForBatch(entry);
+          zipEntries.push({ name: result.outName, data: result.dataBytes });
+          written.push(entry.name);
+        } catch (err) {
+          failures.push(batchFailure(entry, err));
         }
-        zipEntries.push({ name: result.outName, data: result.dataBytes });
       }
 
+      reportBatchFailures(failures);
       if (zipEntries.length === 0) {
         showToast(t('toastZipNoDicom'), 'warn');
-        return;
+        return { written, failures };
       }
 
       const zipBytes = buildZipArchive(zipEntries);
       const zipName = 'dicom_edited_batch.zip';
       downloadBlobBytes(zipBytes, 'application/zip', zipName);
       showToast(t('toastZipDone', { count: zipEntries.length, name: zipName }), 'ok');
-      if (skipped) showToast(t('toastZipSkipped', { count: skipped }), 'warn');
+      return { written, failures };
     });
   }
 
