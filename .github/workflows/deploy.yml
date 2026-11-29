@@ -42,10 +42,12 @@ jobs:
           python3 - "$VER" <<'EOF'
           import datetime, pathlib, re, sys
           ver = sys.argv[1]
+          today = datetime.date.today().isoformat()
           idx = pathlib.Path("_site/index.html")
           html = idx.read_text(encoding="utf-8")
           html = html.replace('./src/styles.css', f'./src/styles.css?v={ver}')
           html = html.replace('./src/main.js', f'./src/main.js?v={ver}')
+          html = re.sub(r'("dateModified"\s*:\s*")[^"]+(")', rf'\g<1>{today}\2', html)
           idx.write_text(html, encoding="utf-8")
           for js in pathlib.Path("_site/src").rglob("*.js"):
               txt = js.read_text(encoding="utf-8")
@@ -57,9 +59,8 @@ jobs:
           sw_txt = re.sub(r"""'(\./src/[^']+\.(?:js|css))'""", rf"'\1?v={ver}'", sw_txt)
           sw.write_text(sw_txt, encoding="utf-8")
           sm = pathlib.Path("_site/sitemap.xml")
-          today = datetime.date.today().isoformat()
           sm.write_text(re.sub(r"<lastmod>[^<]+</lastmod>", f"<lastmod>{today}</lastmod>", sm.read_text(encoding="utf-8")), encoding="utf-8")
-          print(f"Applied cache-busting query ?v={ver} and sitemap lastmod={today}")
+          print(f"Applied cache-busting query ?v={ver}, dateModified={today}, and sitemap lastmod={today}")
           EOF
 
       - name: Upload artifact

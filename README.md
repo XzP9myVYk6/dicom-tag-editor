@@ -24,7 +24,7 @@ All parsing, editing, VR validation, multi-file comparison, anonymization, pixel
   - Drag-to-resize columns (`Tag`, `Keyword / Name`, `VR`, `VM`, `Len`, `Value`) with persistent column widths
   - Color-coded edit states (`Modified`, `Added`, `Pending Delete`, `VR Error`), right-click context menu, full keyboard navigation (`↑↓`, `←→`, `PageUp/PageDown`, `Home/End`), and double-click / `F2` inline editing
 - **Inline Structured Report (`SR`) Reader**
-  - Automatically unlocks an **`SR`** view mode (`Tree | SR | Raw | Compare`) whenever a DICOM Structured Report (`(0040,A730) ContentSequence`) is opened
+  - Automatically unlocks an **`SR`** view mode (`Tree | Pixel | SR | Raw | Compare`) whenever a DICOM Structured Report (`(0040,A730) ContentSequence`) is opened
   - Decodes all SR Value Types (`CONTAINER`, `TEXT`, `CODE`, `NUM` + measurement units, `PNAME`, `DATE`/`TIME`/`DATETIME`, `UIDREF`, `IMAGE`/`COMPOSITE`, `SCOORD`/`TCOORD`) with live search, Markdown copy/export (`.md`), and 1-click jump to the source tag in `Tree` view
 - **Upgraded Anonymizer, DICOM QA Check & Command Palette (`Ctrl+K`)**
   - **Partial De-identification Profiles (`Basic` / `Extended` / `Teaching`, PS3.15-based):** One-click presets applied recursively inside nested sequences, UTC day-offset **Date Shifting** (`DA`/`DT`), `(0012,0063) DeidentificationMethod`, Private tag stripping, consistent UID remapping across all open files (DICOM-defined `1.2.840.10008.*` UIDs preserved), zeroed Part 10 preamble with identifying File Meta removed on export, and live impact preview. These presets do **not** claim full PS3.15 Basic Profile or HIPAA Safe Harbor compliance
@@ -34,6 +34,7 @@ All parsing, editing, VR validation, multi-file comparison, anonymization, pixel
 - **Right-Side Tag Inspector & Raw Hex Debugger**
   - Displays **DICOM PS3.5 VR specifications** (category, max/fixed length, even padding byte, VM allowance, format guide) with live validation
   - Structured **`PN` (Person Name)** component editor (`Alphabetic` / `Ideographic` groups), multi-value (`VM > 1`) list editor, `DA`/`TM` quick date/time helpers, one-click standard `2.25.*` UID generator, and automatic `ISO_IR 192` (UTF-8) charset helper
+  - **Character Set (`SpecificCharacterSet`) Saving Scope:** Supports writing default ASCII, Latin-1 (`ISO_IR 100`), and UTF-8 (`ISO_IR 192`) encodings; editing non-ASCII text in other legacy character sets (such as `ISO 2022 IR 149`) requires switching `(0008,0005) SpecificCharacterSet` to UTF-8 (`ISO_IR 192`) first
   - Expandable **`Raw Bytes (Hex)`** dump on every tag to inspect character encodings and padding bytes
 - **VS Code-Style Multi-File Tabs & Collapsible Explorer**
   - Open multiple `.dcm` files or **drag & drop an entire directory** (with lazy parsing and independent per-file Undo/Redo stacks)
@@ -44,11 +45,11 @@ All parsing, editing, VR validation, multi-file comparison, anonymization, pixel
   - Structured DICOM order (`File Meta 0002` → `Main Dataset` → nested `SQ` children), synchronized scroll/hover/selection, keyboard navigation (`↑↓`, `PageUp/PageDown`, `Home/End`), `Show differences only`, search, Prev/Next diff stepper, and compact diff stat chips
   - Assign File A / B via top dropdowns OR by dragging files directly from the top tab bar or `Open Files` sidebar
 - **Inline Raw View (`dcmdump` · DICOM JSON · Binary Hex) + Error Diagnostics**
-  - Switch seamlessly across **`Tree` / `Raw` / `Compare`** view modes right from the topbar
+  - Switch seamlessly across **`Tree | Pixel | SR | Raw | Compare`** view modes right from the topbar (`Pixel` and `SR` appear when applicable)
   - Inspect, search, copy, or export the live dataset as DCMTK `dcmdump` text, PS3.18 DICOM JSON model (`InlineBinary`, PN component groups), or paginated **Binary Hex dump** with quick jumps (`0x0000 Preamble`, `0x0080 DICM`, `Main`, `PixelData`)
   - Built-in **File Open Error Diagnostics** modal inspecting Part 10 `DICM` header, detected non-DICOM signatures, failure offset, and hex preview
 - **Collapsible Pixel Preview Dock & Full-Pane `Pixel` View Mode**
-  - Switch to full-pane **`Pixel`** mode from the topbar (`Tree | Pixel | Raw | Compare`) or expand directly from the dock header to inspect high-res slices and burned-in PHI text
+  - Switch to full-pane **`Pixel`** mode from the topbar (`Tree | Pixel | SR | Raw | Compare`) or expand directly from the dock header to inspect high-res slices and burned-in PHI text
   - Supports uncompressed Grayscale (8/16-bit signed/unsigned, `MONOCHROME1/2`, Rescale Slope/Intercept), RGB, `YBR_FULL`, `YBR_FULL_422`, **RLE Lossless**, **JPEG Lossless (`.57` / `.70`)**, **JPEG Baseline**, **DICOM Overlay planes (`60xx,3000` & embedded bit-planes)**, multi-frame stepping, and 1-click **PNG export**
   - Interactive mouse/touch drag Window Center/Width (`WC/WW`), CT presets (`Brain`, `Soft`, `Lung`, `Bone`), wheel zoom, `Shift+Drag` pan, Invert, and live cursor `(X, Y)` + pixel/HU readout
 - **Dual UI Styles (`Modern` / `Raw`), Bilingual UI & Mobile Support**
@@ -56,7 +57,7 @@ All parsing, editing, VR validation, multi-file comparison, anonymization, pixel
   - Dedicated mobile bottom tab navigation (`Files` / `Tags` / `Inspect` / `Pixel`) and 2-row card layout on narrow screens
 - **Installable Desktop / Offline App (PWA)**
   - Install as a standalone desktop app from Chrome / Edge with offline Service Worker caching
-  - Registers OS **`.dcm` / `.dicom` file handler** (`launchQueue`) so you can open DICOM files directly from File Explorer with direct `Ctrl+S` overwrite support
+  - Registers OS **`.dcm` / `.dicom` / `.dcm.gz` file handler** (`launchQueue`) so you can open DICOM files directly from File Explorer with direct `Ctrl+S` overwrite support
 
 ---
 
@@ -91,12 +92,12 @@ No build step is required.
   Then open `http://localhost:8080` in your browser.
 - **Automated Regression Tests (Node.js 22+):**
   ```bash
-  node --test tests/dicom-regressions.test.mjs
+  node --test tests/*.test.mjs
   ```
 
 ## Deployment (GitHub Pages)
 
-1. Push to the `main` branch — `.github/workflows/deploy.yml` runs the Node 22 regression test suite, applies commit-hash cache busting across `index.html`, `src/`, and `sw.js`, updates `sitemap.xml`, and deploys to GitHub Pages.
+1. Push to the `main` branch — `.github/workflows/deploy.yml` runs the Node 22 regression test suite, applies commit-hash cache busting across `index.html`, `src/`, and `sw.js`, updates `sitemap.xml` and `index.html` JSON-LD `dateModified`, and deploys to GitHub Pages.
 2. In your repository **Settings → Pages → Build and deployment → Source**, select **GitHub Actions**.
 3. To use a custom domain (e.g., `dcm.tyty.uk`), configure a DNS `CNAME` record pointing to `<username>.github.io` and set the domain under **Settings → Pages → Custom domain**.
 

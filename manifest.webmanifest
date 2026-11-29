@@ -40,7 +40,8 @@
     {
       "action": "./",
       "accept": {
-        "application/dicom": [".dcm", ".dicom"]
+        "application/dicom": [".dcm", ".dicom"],
+        "application/gzip": [".dcm.gz"]
       },
       "icons": [
         {

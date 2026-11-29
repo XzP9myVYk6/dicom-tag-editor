@@ -1,6 +1,6 @@
 /**
  * Offline Service Worker for DICOM Tag Editor PWA.
- * Strategy: Network-First with Cache Fallback for same-origin app assets.
+ * Strategy: Exact Cache-First for versioned (?v=...) assets; Network-First with Cache Fallback for other same-origin assets.
  * CACHE_VERSION and versioned ./src/* URLs are automatically updated during CI deploy.
  */
 
@@ -99,6 +99,16 @@ function fetchWithTimeout(request, init, timeoutMs = NETWORK_TIMEOUT_MS) {
   return fetch(request, { ...init, signal: controller.signal }).finally(() => clearTimeout(timer));
 }
 
+function hasVersionQuery(url) {
+  return url.searchParams.has('v');
+}
+
+function canCacheVersionedRequest(url) {
+  if (!hasVersionQuery(url)) return true;
+  if (CACHE_VERSION === 'dev') return true;
+  return url.searchParams.get('v') === CACHE_VERSION;
+}
+
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
@@ -106,15 +116,36 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
+  if (hasVersionQuery(url)) {
+    event.respondWith((async () => {
+      const exact = await caches.match(request);
+      if (exact) return exact;
+      try {
+        const response = await fetchWithTimeout(request, { cache: 'no-cache' });
+        if (response.ok && response.type === 'basic' && canCacheVersionedRequest(url)) {
+          const copy = response.clone();
+          await caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {});
+        }
+        return response;
+      } catch {
+        return new Response('Offline', { status: 503, statusText: 'Offline' });
+      }
+    })());
+    return;
+  }
+
   const networkReq = request.mode === 'navigate'
     ? fetchWithTimeout(request.url, { cache: 'no-cache' })
     : fetchWithTimeout(request, { cache: 'no-cache' });
 
-  event.waitUntil(networkReq.then((response) => {
-    if (!response.ok || response.type !== 'basic') return;
-    const copy = response.clone();
-    return caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
-  }).catch(() => {}));
+  const shouldCacheResponse = request.mode !== 'navigate' || CACHE_VERSION === 'dev';
+  if (shouldCacheResponse) {
+    event.waitUntil(networkReq.then((response) => {
+      if (!response.ok || response.type !== 'basic') return;
+      const copy = response.clone();
+      return caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+    }).catch(() => {}));
+  }
 
   event.respondWith(
     networkReq.catch(async () => {
