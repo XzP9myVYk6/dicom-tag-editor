@@ -113,10 +113,22 @@ export class AppStore {
     this.lastAnonymizeDateSkips = 0;
     this.lastAnonymizeUnsafePhiTags = [];
     this._batchEditing = false;
+    this._busyDepth = 0;
   }
 
   get isBusy() {
-    return Boolean(this.anonymizing || this._batchEditing);
+    return Boolean(this.anonymizing || this._batchEditing || this._busyDepth > 0);
+  }
+
+  async runBusy(task) {
+    this._busyDepth += 1;
+    try {
+      this.emit('busy');
+      return await task();
+    } finally {
+      this._busyDepth = Math.max(0, this._busyDepth - 1);
+      try { this.emit('busy'); } catch { /* preserve primary outcome */ }
+    }
   }
 
   subscribe(fn) {

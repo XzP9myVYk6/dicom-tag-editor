@@ -17,9 +17,7 @@ import {
 } from './vrSpec.js';
 import { getTransferSyntaxInfo, parseTagString, tagHex } from './dictionary.js';
 import { encodeDicomString } from './charset.js';
-import { getSopInstanceUid } from './uid.js';
-
-const DICOMDIR_SOP_CLASS = '1.2.840.10008.1.3.10';
+import { DICOMDIR_SOP_CLASS, getSopInstanceUid } from './documentSession.js';
 // Same Implementation Class UID the sample generator writes.
 const IMPLEMENTATION_CLASS_UID = '1.2.826.0.1.3680043.8.498.1';
 const DEIDENTIFIED_META_REMOVALS = new Set([
