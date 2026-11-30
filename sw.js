@@ -35,6 +35,7 @@ const PRECACHE_URLS = [
   './src/dicom/phiSpec.js',
   './src/dicom/pixelGeometry.js',
   './src/dicom/pixelRenderer.js',
+  './src/dicom/pixelSession.js',
   './src/dicom/qaChecker.js',
   './src/dicom/sampleGenerator.js',
   './src/dicom/srParser.js',

@@ -778,6 +778,8 @@ function decodeUncompressedBytes(rawBytes, meta, frameIndex) {
     max,
     autoWC,
     autoWW,
+    rescaleSlope,
+    rescaleIntercept,
     windowCenter: meta.windowCenter ?? null,
     windowWidth: meta.windowWidth ?? null,
     voiFunction: meta.voiFunction || 'LINEAR',
