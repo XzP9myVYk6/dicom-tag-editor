@@ -38,6 +38,7 @@ const PRECACHE_URLS = [
   './src/dicom/sampleGenerator.js',
   './src/dicom/srParser.js',
   './src/dicom/uid.js',
+  './src/dicom/documentSession.js',
   './src/dicom/vrSpec.js',
   './src/dicom/writer.js',
   './src/ui/fileList.js',

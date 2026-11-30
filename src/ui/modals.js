@@ -1042,7 +1042,7 @@ export class ModalManager {
       });
       if (res.locked) {
         valGroup.classList.remove('hidden');
-        feedbackEl.innerHTML = `<span class="text-danger">${escapeHtml(t(getReadOnlyTagMessage(tagHex(parsed.group, parsed.element))))}</span>`;
+        feedbackEl.innerHTML = `<span class="text-danger">${escapeHtml(t(getReadOnlyTagMessage(tagHex(parsed.group, parsed.element), null)))}</span>`;
         return;
       }
       this.close();

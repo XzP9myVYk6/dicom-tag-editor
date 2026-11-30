@@ -5,8 +5,8 @@
 
 import { getVrSpec, NUMERIC_VRS } from '../dicom/vrSpec.js';
 import { computeVm } from '../dicom/parser.js';
-import { isPhiNode, getPhiTagInfo } from '../dicom/phiSpec.js';
-import { canEditNodeValue, getReadOnlyTagMessage } from '../state/store.js';
+import { getPhiTagInfo } from '../dicom/phiSpec.js';
+import { canEditNodeValue, getReadOnlyTagMessage, isActivePhiNode } from '../dicom/documentSession.js';
 import { copyTextToClipboard } from '../utils/uiHelpers.js';
 import { openPopupMenu, closePopupMenu } from './popupMenu.js';
 import { icons, escapeHtml } from './icons.js';
@@ -116,9 +116,9 @@ export class TreeView {
 
   _buildTagContextItems(node, id, info = null) {
     const ancestorDeleted = Boolean(info?.ancestorDeleted);
-    const canEdit = canEditNodeValue(node, info);
+    const canEdit = canEditNodeValue(node, info, this.store.doc);
     const isDeleted = node.status === 'deleted';
-    const canDelete = !ancestorDeleted && !getReadOnlyTagMessage(node.tag);
+    const canDelete = !ancestorDeleted && !getReadOnlyTagMessage(node.tag, this.store.doc);
     const canRevert = canDelete && (node.status === 'modified' || node.status === 'added');
 
     const runAction = (action) => () => {
@@ -220,7 +220,7 @@ export class TreeView {
       case 'invalid':
         return node.status !== 'deleted' && node.validation && !node.validation.valid;
       case 'phi':
-        return isPhiNode(node) && (node.isBinary || String(node.value || '').trim() !== '');
+        return isActivePhiNode(node);
       case 'sequence':
         return node.isSequence;
       case 'private':
@@ -239,6 +239,7 @@ export class TreeView {
     const out = [];
     const hasQuery = tokens.length > 0;
     for (const node of nodes || []) {
+      if (mode === 'phi' && node.status === 'deleted') continue;
       const selfMatches = this._matchesQuery(node, tokens) && this._matchesFilterMode(node, mode);
       if (node.isSequence) {
         const filteredItems = [];
@@ -340,8 +341,8 @@ export class TreeView {
     const n = row.node;
     const spec = getVrSpec(n.vr);
     const invalid = n.status !== 'deleted' && n.validation && !n.validation.valid;
-    const phiInfo = isPhiNode(n) && (n.isBinary || String(n.value || '').trim() !== '') ? getPhiTagInfo(n.tag) : null;
-    const readOnlyReason = getReadOnlyTagMessage(n.tag);
+    const phiInfo = isActivePhiNode(n) ? getPhiTagInfo(n.tag) : null;
+    const readOnlyReason = getReadOnlyTagMessage(n.tag, this.store.doc);
     const indent = this._computeIndent(row.depth);
 
     const vm = computeVm(n);
@@ -356,7 +357,7 @@ export class TreeView {
             : TEXT_ENCODER.encode(n.value || '').length;
 
     let valueHtml;
-    if (this.inlineEditId === n.id && canEditNodeValue(n)) {
+    if (this.inlineEditId === n.id && canEditNodeValue(n, null, this.store.doc)) {
       valueHtml = `<input class="inline-edit-input" data-inline-id="${n.id}" value="${escapeHtml(n.value)}" />`;
     } else if (n.isSequence) {
       valueHtml = `<span class="val-seq">${(n.items || []).length} item(s)</span>`;
@@ -384,7 +385,7 @@ export class TreeView {
   }
 
   /**
-   * Fast-path: patch a single edited tag row in-place during live typing without rebuilding the full tree DOM.
+   * Patch the edited tag and any related mounted rows during live typing.
    * @param {string | null} nodeId
    * @returns {boolean}
    */
@@ -392,10 +393,19 @@ export class TreeView {
     if (!nodeId || this.inlineEditId || this.store.filterMode !== 'all' || this.store.searchQuery.trim()) {
       return false;
     }
+    const editedRowEl = this._getRowElement(nodeId);
+    if (!editedRowEl || !this._patchTagRow(nodeId, editedRowEl)) return false;
+    for (const id of this.store.lastAffectedIds) {
+      if (id === nodeId) continue;
+      const rowEl = this._getRowElement(id);
+      if (rowEl && !this._patchTagRow(id, rowEl)) return false;
+    }
+    return true;
+  }
+
+  _patchTagRow(nodeId, rowEl) {
     const row = this.visibleRows.find((r) => r.kind === 'tag' && r.id === nodeId);
     if (!row) return false;
-    const rowEl = this._getRowElement(nodeId);
-    if (!rowEl) return false;
 
     const { n, invalid, readOnlyReason, vm, byteLen, nameHtml, valCellHtml } = this._buildTagRowParts(row);
     rowEl.classList.remove('status-unchanged', 'status-modified', 'status-added', 'status-deleted', 'has-error');
@@ -421,13 +431,6 @@ export class TreeView {
       );
     }
 
-    // If SOPInstanceUID (0008,0018) was edited, also patch synced MediaStorageSOPInstanceUID (0002,0003) if visible.
-    if (n.tag === '00080018' && this.store.doc?.hasPart10Header) {
-      const metaSop = this.store.doc.metaNodes.find((m) => m.tag === '00020003');
-      if (metaSop && metaSop.id !== nodeId) {
-        this.tryPatchEditedNode(metaSop.id);
-      }
-    }
     return true;
   }
 
@@ -606,12 +609,12 @@ export class TreeView {
       this.callbacks.onToast?.(t('deletedSeqEditErr'), 'info');
       return;
     }
-    const readOnlyReason = getReadOnlyTagMessage(info.node.tag);
+    const readOnlyReason = getReadOnlyTagMessage(info.node.tag, this.store.doc);
     if (readOnlyReason) {
       this.callbacks.onToast?.(t(readOnlyReason), 'info');
       return;
     }
-    if (!canEditNodeValue(info.node, info)) return;
+    if (!canEditNodeValue(info.node, info, this.store.doc)) return;
     this.inlineEditId = nodeId;
     this.render();
   }

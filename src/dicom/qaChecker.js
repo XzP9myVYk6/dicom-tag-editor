@@ -5,7 +5,7 @@
  */
 
 import { dicomStringEncodingError } from './charset.js';
-import { isPhiNode } from './phiSpec.js';
+import { DICOMDIR_SOP_CLASS, getSopClassUid, getSopInstanceUid, isActivePhiNode } from './documentSession.js';
 import { isSrDocument } from './srParser.js';
 import { NUMERIC_VRS, validateVrValue } from './vrSpec.js';
 
@@ -49,7 +49,7 @@ export function runDicomQaCheck(doc) {
     const charset = csNode ? String(csNode.value || '').trim() : inheritedCharset;
     for (const n of nodes || []) {
       if (n.status === 'deleted') continue;
-      if (isPhiNode(n) && (n.isBinary || n.isSequence || String(n.value || '').trim() !== '')) {
+      if (isActivePhiNode(n)) {
         phiCount++;
       }
       if (!n.isBinary && !n.isSequence) {
@@ -101,7 +101,7 @@ export function runDicomQaCheck(doc) {
   checkedRules++;
   if (doc.hasPart10Header) {
     const metaSopClass = getVal(meta, '00020002');
-    const mainSopClass = getVal(main, '00080016');
+    const mainSopClass = getSopClassUid(doc);
     if (metaSopClass && mainSopClass && metaSopClass !== mainSopClass) {
       errors.push({
         code: 'qaMetaSopClassMismatch',
@@ -113,7 +113,7 @@ export function runDicomQaCheck(doc) {
     }
 
     const metaSopInst = getVal(meta, '00020003');
-    const mainSopInst = getVal(main, '00080018');
+    const mainSopInst = getSopInstanceUid(doc);
     if (metaSopInst && mainSopInst && metaSopInst !== mainSopInst) {
       errors.push({
         code: 'qaMetaSopInstMismatch',
@@ -147,7 +147,7 @@ export function runDicomQaCheck(doc) {
   }
 
   // 3) Core root IOD UIDs & Modality (skip for DICOMDIR Media Storage Directory)
-  const isDicomDir = getVal(meta, '00020002') === '1.2.840.10008.1.3.10';
+  const isDicomDir = getVal(meta, '00020002') === DICOMDIR_SOP_CLASS;
   if (!isDicomDir) {
     checkedRules++;
     const coreRequired = [

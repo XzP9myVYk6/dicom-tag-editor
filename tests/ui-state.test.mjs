@@ -3,13 +3,16 @@ import { readFileSync, readdirSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { parseDicomBuffer } from '../src/dicom/parser.js';
+import { DICOMDIR_SOP_CLASS, DicomDocumentSession, countDocInvalid } from '../src/dicom/documentSession.js';
+import { runDicomQaCheck } from '../src/dicom/qaChecker.js';
 import { generateSampleDicomBuffer } from '../src/dicom/sampleGenerator.js';
 import { writeDicomDocument } from '../src/dicom/writer.js';
-import { AppStore, canEditNodeValue, countDocChanges } from '../src/state/store.js';
+import { AppStore, canEditNodeValue, countDocChanges, getReadOnlyTagMessage, isMediaStorageSopClassSynced } from '../src/state/store.js';
 import { buildCompareRows } from '../src/ui/compareView.js';
 import { ModalManager } from '../src/ui/modals.js';
 import { PixelPanel } from '../src/ui/pixelPanel.js';
 import { RawView } from '../src/ui/rawView.js';
+import { TreeView } from '../src/ui/treeView.js';
 import { createFileIoController } from '../src/io/fileIo.js';
 import { stripDicomBaseName } from '../src/utils/uiHelpers.js';
 import { setLang, t } from '../src/i18n.js';
@@ -1224,18 +1227,28 @@ test('deleted tag cannot be restored next to a same-tag node added with another 
 });
 
 test('(0002,0002) is read-only while synced from (0008,0016) and stays editable for DICOMDIR', async () => {
-  const { getReadOnlyTagMessage, isMediaStorageSopClassSynced } = await import('../src/state/store.js');
   setLang('en');
   const doc = await parseDicomBuffer(await generateSampleDicomBuffer(), 'ro.dcm');
   const store = new AppStore();
   store.loadDocument(doc);
+  const ct = store.getActiveEntry().session;
   const meta = doc.metaNodes.find((n) => n.tag === '00020002');
-  assert.equal(getReadOnlyTagMessage('00020002', doc), 'mediaStorageSopClassReadOnly');
-  assert.equal(getReadOnlyTagMessage('00020002'), 'mediaStorageSopClassReadOnly');
+  const dicomDir = {
+    hasPart10Header: true,
+    metaNodes: [{ ...meta, value: DICOMDIR_SOP_CLASS, originalValue: DICOMDIR_SOP_CLASS }],
+    datasetNodes: [],
+  };
+  const directory = new DicomDocumentSession(dicomDir);
+  const dirMeta = dicomDir.metaNodes[0];
+  assert.equal(getReadOnlyTagMessage(meta.tag, ct.doc), 'mediaStorageSopClassReadOnly');
+  assert.equal(getReadOnlyTagMessage(dirMeta.tag, directory.doc), null);
+  assert.equal(getReadOnlyTagMessage(meta.tag, null), null);
   assert.ok(t('mediaStorageSopClassReadOnly').includes('(0008,0016)'));
-  assert.equal(canEditNodeValue(meta), false);
-  assert.equal(store.updateNodeValue(meta.id, '1.2.3'), false);
-  store.toggleDeleteNode(meta.id);
+  assert.equal(canEditNodeValue(dirMeta, null, directory.doc), true);
+  assert.equal(canEditNodeValue(meta, null, ct.doc), false);
+  assert.equal(ct.updateNodeValue(meta.id, '1.2.3'), false);
+  assert.equal(directory.updateNodeValue(dirMeta.id, '1.2.3'), true);
+  ct.toggleDeleteNode(meta.id);
   assert.equal(meta.status, 'unchanged');
 
   // Without a dataset SOP Class UID the writer keeps (0002,0002), so it stays editable.
@@ -1246,13 +1259,129 @@ test('(0002,0002) is read-only while synced from (0008,0016) and stays editable 
   store.undo();
   assert.equal(isMediaStorageSopClassSynced(doc), true);
 
-  const dicomDir = {
-    hasPart10Header: true,
-    metaNodes: [{ tag: '00020002', value: '1.2.840.10008.1.3.10', originalValue: '1.2.840.10008.1.3.10' }],
-    datasetNodes: [],
-  };
   assert.equal(getReadOnlyTagMessage('00020002', dicomDir), null);
-  assert.equal(getReadOnlyTagMessage('00020002', null), null);
+});
+
+test('a session reports synced SOP UID rows and preserves the saved baseline through undo and redo', async () => {
+  const doc = await parseDicomBuffer(await generateSampleDicomBuffer(), 'session.dcm');
+  const session = new DicomDocumentSession(doc);
+  const cls = doc.datasetNodes.find((node) => node.tag === '00080016');
+  const mainUid = doc.datasetNodes.find((node) => node.tag === '00080018');
+  const metaClass = doc.metaNodes.find((node) => node.tag === '00020002');
+  const metaUid = doc.metaNodes.find((node) => node.tag === '00020003');
+  const originalClass = metaClass.value;
+  const initialRevision = session.revision;
+
+  assert.equal(session.updateNodeValue(cls.id, '1.2.840.10008.5.1.4.1.1.4', { coalesce: true }), true);
+  assert.deepEqual(new Set(session.lastAffectedIds), new Set([cls.id, metaClass.id]));
+  assert.equal(metaClass.value, cls.value);
+  assert.equal(session.markSaved(initialRevision), false);
+  assert.equal(session.markSaved(session.revision), true);
+  assert.equal(countDocChanges(doc), 0);
+
+  session.undo();
+  assert.equal(metaClass.value, originalClass);
+  assert.equal(metaClass.status, 'modified');
+  session.redo();
+  assert.equal(metaClass.value, cls.value);
+  assert.equal(countDocChanges(doc), 0);
+
+  assert.equal(session.updateNodeValue(mainUid.id, '2.25.123456'), true);
+  assert.deepEqual(new Set(session.lastAffectedIds), new Set([mainUid.id, metaUid.id]));
+  assert.equal(metaUid.value, mainUid.value);
+});
+
+test('undoing an added dataset SOP Class UID restores the manually edited File Meta UID', async () => {
+  const doc = await parseDicomBuffer(await generateSampleDicomBuffer(), 'class-without-dataset-uid.dcm');
+  doc.datasetNodes = doc.datasetNodes.filter((node) => node.tag !== '00080016');
+  const session = new DicomDocumentSession(doc);
+  const meta = doc.metaNodes.find((node) => node.tag === '00020002');
+  const manualValue = '1.2.3';
+  const datasetValue = '1.2.4';
+  assert.equal(session.updateNodeValue(meta.id, manualValue), true);
+  session.addTag({ group: 0x0008, element: 0x0016, vr: 'UI', value: datasetValue });
+  assert.equal(meta.value, datasetValue);
+  session.undo();
+  assert.equal(meta.value, manualValue);
+  assert.equal(meta.status, 'modified');
+  session.redo();
+  assert.equal(meta.value, datasetValue);
+});
+
+test('the live tree patch updates the edited SOP Class row and the synced File Meta row', async () => {
+  const doc = await parseDicomBuffer(await generateSampleDicomBuffer(), 'patched.dcm');
+  const store = new AppStore();
+  store.loadDocument(doc);
+  const cls = doc.datasetNodes.find((node) => node.tag === '00080016');
+  const meta = doc.metaNodes.find((node) => node.tag === '00020002');
+  const ids = [cls.id, meta.id];
+  const tree = Object.create(TreeView.prototype);
+  tree.store = store;
+  tree.visibleRows = [cls, meta].map((node) => ({ kind: 'tag', id: node.id, node, depth: 1 }));
+  const elementsById = new Map(ids.map((id) => {
+    const classList = { add() {}, remove() {}, toggle() {} };
+    const val = { classList, querySelector: () => null };
+    const cells = { '.col-name': {}, '.col-vm': {}, '.col-len': {}, '.col-val': val };
+    return [id, { classList, querySelector: (selector) => cells[selector] }];
+  }));
+  tree._getRowElement = (id) => elementsById.get(id);
+
+  const value = '1.2.840.10008.5.1.4.1.1.4';
+  store.updateNodeValue(cls.id, value, { coalesce: true });
+  assert.equal(tree.tryPatchEditedNode(store.lastEditedNodeId), true);
+  for (const element of elementsById.values()) {
+    assert.ok(element.querySelector('.col-val').innerHTML.includes(value));
+  }
+});
+
+test('QA and workspace stats count active PHI sequences and exclude their deleted branches', async () => {
+  const doc = await parseDicomBuffer(await generateSampleDicomBuffer(), 'phi-sq.dcm');
+  const store = new AppStore();
+  store.loadDocument(doc);
+  const baseline = runDicomQaCheck(doc).phiCount;
+  const { node: sq } = store.addTag({ group: 0x0010, element: 0x1002, vr: 'SQ' });
+  const { node: child } = store.addTag({
+    group: 0x0010, element: 0x0010, vr: 'PN', value: 'PHI^EXAMPLE', targetList: sq.items[0].children,
+  });
+  const count = () => {
+    const stats = store.getStatsAndDiff();
+    assert.equal(stats.phiCount, runDicomQaCheck(doc).phiCount);
+    assert.equal(stats.invalid, countDocInvalid(doc));
+    return stats.phiCount;
+  };
+  assert.equal(count(), baseline + 2);
+  const tree = Object.create(TreeView.prototype);
+  assert.equal(tree._matchesFilterMode(sq, 'phi'), true);
+  store.markSaved(doc, store.getDocumentRevision(doc));
+  store.toggleDeleteNode(sq.id);
+  assert.equal(child.status, 'unchanged');
+  assert.equal(count(), baseline);
+  assert.deepEqual(tree._filterTree([sq], [], 'phi'), []);
+});
+
+test('file removal keeps the surviving session, including state written while it was inactive', async () => {
+  const buffer = await generateSampleDicomBuffer();
+  const docs = await Promise.all(['a.dcm', 'b.dcm', 'c.dcm'].map((name) => parseDicomBuffer(buffer.slice(0), name)));
+  const store = new AppStore();
+  for (const doc of docs) store.loadDocument(doc, null, { append: true });
+  const [a, b, c] = store.files;
+  const name = patientName(b.doc);
+  b.session.updateNodeValue(name.id, 'B^EDITED');
+  b.session.selectedId = name.id;
+  b.session.expandedIds = new Set(['__main__']);
+
+  assert.deepEqual(await store.removeFile(c.id), { fallbackErrors: [] });
+  assert.equal(store.getActiveEntry(), b);
+  assert.equal(store.selectedId, name.id);
+  assert.equal(store.expandedIds, b.session.expandedIds);
+  assert.equal(store.undoStack, b.session.undoStack);
+  assert.deepEqual(await store.removeFiles([a.id]), { fallbackErrors: [] });
+  store.undo();
+  assert.equal(name.status, 'unchanged');
+  assert.equal(store.redoStack, b.session.redoStack);
+  await store.removeFiles([b.id]);
+  assert.equal(store.doc, null);
+  assert.equal(store.canUndo(), false);
 });
 
 test('UID regeneration keeps standard/external reference OIDs such as CodingSchemeUID and MappingResourceUID', async () => {
