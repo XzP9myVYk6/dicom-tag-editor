@@ -1,11 +1,10 @@
 /**
  * Main entry point for DICOM Tag Editor web app.
- * Coordinates Store, FileIoController, FileListPanel, FileTabsBar, TreeView,
- * InspectorPanel, PixelPanel, RawView, CompareView, Modals, Mobile Tabs, and Shortcuts.
+ * Binds the workspace controllers and views to the browser.
  */
 
-import { AppStore, hasPixelData } from './state/store.js';
-import { isSrDocument } from './dicom/srParser.js';
+import { AppStore } from './state/store.js';
+import { createWorkspaceController } from './state/workspaceController.js';
 import { createFileIoController } from './io/fileIo.js';
 import { FileListPanel } from './ui/fileList.js';
 import { FileTabsBar } from './ui/fileTabs.js';
@@ -189,7 +188,6 @@ function applyLanguage() {
   btnDiff.title = t('btnDiffTitle');
   btnDiff.setAttribute('aria-label', t('btnDiff'));
   btnSaveMain.innerHTML = `${icons.save(15)}<span>${t('btnSave')}</span>`;
-  btnSaveMain.title = store.fileHandle ? t('btnSaveDirectTitle') : t('btnSaveAsTitle');
   btnSaveMain.setAttribute('aria-label', t('btnSave'));
   btnSaveMenu.innerHTML = icons.chevronDown(13);
   btnSaveMenu.title = t('btnSaveMenuTitle');
@@ -233,7 +231,7 @@ const treeView = new TreeView(treeBody, store, {
 });
 
 function jumpToNode(id) {
-  if (store.viewMode !== 'tree') store.setViewMode('tree');
+  store.setViewMode('tree');
   store.setSearchQuery('');
   store.setFilterMode('all');
   store.expandAll();
@@ -261,19 +259,68 @@ const fileIo = createFileIoController({
   showToast,
 });
 
+const workspace = createWorkspaceController({
+  store,
+  actions: {
+    canFolderSave: () => window.isSecureContext && typeof window.showDirectoryPicker === 'function',
+    openFiles: fileIo.openFileDialog,
+    loadSample: fileIo.loadSampleDicom,
+    addTag: () => modals.openAddTag(null),
+    batchEdit: () => modals.openBatchEdit(),
+    anonymize: () => modals.openAnonymize(),
+    qaCheck: () => modals.openQaCheck(),
+    showDiff: () => modals.openDiff(),
+    exportPixel: () => pixelPanel.exportPng(),
+    exportSr: () => srView.exportMarkdown(),
+    exportRaw: () => rawView.exportCurrent(),
+    getRawExportExtension: () => rawView.getExportExtension(),
+    saveDirect: fileIo.saveDocumentDirect,
+    saveAs: fileIo.saveDocumentAs,
+    saveAllFolder: fileIo.saveAllToFolder,
+    saveAllZip: fileIo.saveAllAsZip,
+    flushInlineEdit: () => {
+      const active = document.activeElement;
+      if (active?.matches('.inline-edit-input') && treeBody.contains(active)) active.blur();
+    },
+    openSettings: () => {
+      closePopupMenu();
+      modals.openSettings();
+    },
+    openPalette: (items) => {
+      closePopupMenu();
+      modals.openCommandPalette(items);
+    },
+    closeModal: () => modals.close(),
+    closeFile: fileIo.confirmAndCloseFile,
+    focusSearch: (mode) => {
+      const view = { compare: compareView, sr: srView, raw: rawView }[mode];
+      if (view) {
+        view.focusSearch();
+      } else {
+        searchInput.focus();
+        searchInput.select();
+      }
+    },
+    onSwitchError: (err, entry) =>
+      modals.openFileError([{ fileName: entry?.name, size: entry?.size, error: err }]),
+    renderFiles: () => {
+      fileListPanel.render();
+      fileTabs.render();
+    },
+  },
+});
+
 const fileListPanel = new FileListPanel(fileListPane, store, {
   onClearAll: () => goHomeWithConfirm(),
   onSaveFile: (entry) => fileIo.saveFileEntry(entry, false),
   onToast: showToast,
-  onSwitchError: (err, entry) =>
-    modals.openFileError([{ fileName: entry?.name, size: entry?.size, error: err }]),
+  onSwitchFile: workspace.switchFile,
   onCloseFile: (id) => fileIo.confirmAndCloseFile(id),
   onCloseFiles: (ids) => fileIo.confirmAndCloseFiles(ids),
 });
 
 const fileTabs = new FileTabsBar(fileTabsBar, store, {
-  onSwitchError: (err, entry) =>
-    modals.openFileError([{ fileName: entry?.name, size: entry?.size, error: err }]),
+  onSwitchFile: workspace.switchFile,
   onCloseFile: (id) => fileIo.confirmAndCloseFile(id),
   onCloseFiles: (ids) => fileIo.confirmAndCloseFiles(ids),
 });
@@ -312,21 +359,20 @@ function applyUiStyle() {
   syncThemeColorMeta();
 }
 
-function updateToolbarAndHeader() {
-  const hasDoc = Boolean(store.doc);
-  const fileCount = store.files.length;
+function syncMobileTabs({ mobileTab, mobileActiveTab }) {
+  editorView.setAttribute('data-mobile-tab', mobileTab);
+  mobileNav.querySelectorAll('.mob-tab').forEach((tab) => {
+    tab.classList.toggle('active', tab.dataset.mobTab === mobileActiveTab);
+  });
+}
+
+function updateToolbarAndHeader(state) {
+  const { doc, hasDoc, fileCount, hasPixel, isSr, inCompare, inPixel, inSr, inRaw, inTree } = state;
 
   welcomeView.classList.toggle('hidden', hasDoc);
   editorView.classList.toggle('hidden', !hasDoc);
   mobileNav.classList.toggle('hidden', !hasDoc);
 
-  const hasPixel = hasDoc && hasPixelData(store.doc);
-  const isSr = hasDoc && isSrDocument(store.doc);
-  const inCompare = hasDoc && store.viewMode === 'compare' && fileCount >= 2;
-  const inPixel = hasPixel && store.viewMode === 'pixel';
-  const inSr = isSr && store.viewMode === 'sr';
-  const inRaw = hasDoc && store.viewMode === 'raw';
-  const inTree = hasDoc && !inCompare && !inPixel && !inSr && !inRaw;
   editorView.classList.toggle('compare-active', inCompare);
   editorView.classList.toggle('pixel-active', inPixel);
   editorView.classList.toggle('sr-active', inSr);
@@ -339,20 +385,13 @@ function updateToolbarAndHeader() {
   comparePane.classList.toggle('hidden', !inCompare);
 
   // Sync mobile tab state on editor view & bottom nav
-  editorView.setAttribute('data-mobile-tab', store.mobileTab);
+  syncMobileTabs(state);
   mobFilesCount.textContent = String(fileCount);
-  const isSpecialView = inCompare || inPixel || inSr || inRaw;
-  mobileNav.querySelectorAll('.mob-tab').forEach((tab) => {
-    const isActiveMobTab = isSpecialView
-      ? store.mobileTab === 'files' && tab.dataset.mobTab === 'files'
-      : tab.dataset.mobTab === store.mobileTab;
-    tab.classList.toggle('active', isActiveMobTab);
-  });
 
   // Files toggle & View Mode segmented switcher in topbar
   btnFiles.classList.toggle('hidden', !hasDoc);
   btnFiles.innerHTML = `${icons.files(15)}<span>${t('btnFiles')} (${fileCount})</span>`;
-  btnFiles.classList.toggle('btn-primary', store.showFileList && hasDoc);
+  btnFiles.classList.toggle('btn-primary', state.showFiles && hasDoc);
 
   viewModeGroup.classList.toggle('hidden', !hasDoc);
   btnViewTree.disabled = !hasDoc;
@@ -361,7 +400,7 @@ function updateToolbarAndHeader() {
   btnViewSr.classList.toggle('hidden', !isSr);
   btnViewSr.disabled = !isSr;
   btnViewRaw.disabled = !hasDoc;
-  btnViewCompare.disabled = !hasDoc || fileCount < 2;
+  btnViewCompare.disabled = !state.availableViews.includes('compare');
   btnViewCompare.title = fileCount >= 2 ? t('btnCompareTitle') : t('btnCompareNeedTwoTitle');
   btnViewTree.classList.toggle('active', inTree);
   btnViewPixel.classList.toggle('active', inPixel);
@@ -374,14 +413,13 @@ function updateToolbarAndHeader() {
   btnViewRaw.setAttribute('aria-pressed', String(inRaw));
   btnViewCompare.setAttribute('aria-pressed', String(inCompare));
 
-  const busy = store.isBusy;
-  btnUndo.disabled = inCompare || busy || !store.canUndo();
-  btnRedo.disabled = inCompare || busy || !store.canRedo();
-  btnEditMenu.disabled = !hasDoc || busy;
-  btnDiff.disabled = !hasDoc || inCompare;
-  btnSaveMain.disabled = !hasDoc || inCompare || busy;
-  btnSaveMain.title = store.fileHandle ? t('btnSaveDirectTitle') : t('btnSaveAsTitle');
-  btnSaveMenu.disabled = !hasDoc || busy || (inCompare && fileCount < 2);
+  btnUndo.disabled = !state.canUndo;
+  btnRedo.disabled = !state.canRedo;
+  btnEditMenu.disabled = !state.canOpenMenus;
+  btnDiff.disabled = !state.canDiff;
+  btnSaveMain.disabled = !state.canEdit;
+  btnSaveMain.title = state.hasFileHandle ? t('btnSaveDirectTitle') : t('btnSaveAsTitle');
+  btnSaveMenu.disabled = !state.canOpenMenus;
 
   if (!hasDoc) {
     summaryStrip.classList.add('hidden');
@@ -389,7 +427,6 @@ function updateToolbarAndHeader() {
     return;
   }
 
-  const doc = store.doc;
   const stats = store.getStatsAndDiff();
   const savePending = doc.needsResave || doc.deidentificationChanged;
   const totalChanges = (stats.modified + stats.added + stats.deleted) || Number(Boolean(savePending));
@@ -482,25 +519,16 @@ store.subscribe((reason) => {
     inspector.render(reason);
     return;
   }
+  const state = workspace.getViewState();
   if (reason === 'layout') {
-    const hasDoc = Boolean(store.doc);
-    const showFiles = store.showFileList && store.files.length > 0;
+    const { hasDoc, showFiles, mobileTab, syncPixelOnLayout } = state;
     btnFiles.classList.toggle('btn-primary', showFiles && hasDoc);
     fileListPane.classList.toggle('desktop-hidden', !showFiles);
-    if ((showFiles || store.mobileTab === 'files') && !fileListPane.hasChildNodes()) {
+    if ((showFiles || mobileTab === 'files') && !fileListPane.hasChildNodes()) {
       fileListPanel.render();
     }
-    editorView.setAttribute('data-mobile-tab', store.mobileTab);
-    const isSpecialView = store.viewMode !== 'tree';
-    mobileNav.querySelectorAll('.mob-tab').forEach((tab) => {
-      const isActiveMobTab = isSpecialView
-        ? store.mobileTab === 'files' && tab.dataset.mobTab === 'files'
-        : tab.dataset.mobTab === store.mobileTab;
-      tab.classList.toggle('active', isActiveMobTab);
-    });
-    if (store.viewMode === 'tree' || store.viewMode === 'pixel') {
-      pixelPanel.sync(false);
-    }
+    syncMobileTabs(state);
+    if (syncPixelOnLayout) pixelPanel.sync(false);
     return;
   }
   if (reason === 'document' || reason === 'compare' || reason === 'view' || reason === 'lang') {
@@ -515,28 +543,28 @@ store.subscribe((reason) => {
     rawView.reset();
     srView.reset();
   }
-  updateToolbarAndHeader();
+  updateToolbarAndHeader(state);
   fileListPanel.render();
   fileTabs.render();
   if (reason === 'document' || reason === 'files') {
     pixelPanel.pruneStaleDoc();
   }
-  if (store.viewMode !== 'tree' && store.viewMode !== 'pixel') {
+  if (!state.syncPixelOnLayout) {
     pixelPanel.suspend();
   }
-  if (store.viewMode === 'compare' && store.files.length >= 2) {
+  if (state.inCompare) {
     compareView.render(reason);
     return;
   }
-  if (store.viewMode === 'pixel' && store.doc && hasPixelData(store.doc)) {
+  if (state.inPixel) {
     pixelPanel.sync(reason === 'document' || reason === 'lang');
     return;
   }
-  if (store.viewMode === 'sr' && store.doc && isSrDocument(store.doc)) {
+  if (state.inSr) {
     srView.render(reason);
     return;
   }
-  if (store.viewMode === 'raw' && store.doc) {
+  if (state.inRaw) {
     rawView.render(reason);
     return;
   }
@@ -549,7 +577,7 @@ store.subscribe((reason) => {
 });
 
 window.addEventListener('resize', () => {
-  if (store.viewMode !== 'tree' && store.viewMode !== 'pixel') return;
+  if (!workspace.getViewState().syncPixelOnLayout) return;
   pixelPanel.sync(false);
   pixelPanel.fitCanvas();
 });
@@ -585,9 +613,9 @@ window.addEventListener('beforeunload', (e) => {
   }
 });
 
-btnOpen.addEventListener('click', () => fileIo.openFileDialog());
-btnWelcomeOpen.addEventListener('click', () => fileIo.openFileDialog());
-btnWelcomeSample.addEventListener('click', () => fileIo.loadSampleDicom());
+btnOpen.addEventListener('click', () => workspace.runCommand('open'));
+btnWelcomeOpen.addEventListener('click', () => workspace.runCommand('open'));
+btnWelcomeSample.addEventListener('click', () => workspace.runCommand('sample'));
 btnWelcomeScroll?.addEventListener('click', () => {
   document.getElementById('welcome-guide-title')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 });
@@ -602,144 +630,36 @@ btnFiles.addEventListener('click', () => store.toggleFileList());
 viewModeGroup.addEventListener('click', (e) => {
   const btn = e.target.closest('[data-view-mode]');
   if (!btn || btn.disabled) return;
-  store.setViewMode(btn.dataset.viewMode);
+  workspace.runCommand(`view-${btn.dataset.viewMode}`);
 });
 
 // ============================================================================
 // Topbar Dropdown Menus (Edit & Save Split Button)
 // ============================================================================
-function openEditMenu() {
-  const hasDoc = Boolean(store.doc);
-  const fileCount = store.files.length;
-  const inCompare = hasDoc && store.compareMode && fileCount >= 2;
-  const busy = store.isBusy;
-
-  openPopupMenu({
-    triggerEl: btnEditMenu,
-    anchorEl: btnEditMenu,
-    className: 'toolbar-menu',
-    items: [
-      {
-        icon: icons.plus(14),
-        label: t('btnAddTag'),
-        disabled: !hasDoc || inCompare,
-        action: () => modals.openAddTag(null),
-      },
-      {
-        icon: icons.sliders(14),
-        label: t('fileListBatchEdit'),
-        shortcut: fileCount > 1 ? String(fileCount) : '',
-        disabled: fileCount < 1 || busy,
-        action: () => modals.openBatchEdit(),
-      },
-      { sep: true },
-      {
-        icon: icons.shield(14),
-        label: t('btnAnonymize'),
-        disabled: !hasDoc || inCompare || busy,
-        action: () => modals.openAnonymize(),
-      },
-      {
-        icon: icons.checkCircle(14),
-        label: t('btnQaCheck'),
-        disabled: !hasDoc || inCompare || busy,
-        action: () => modals.openQaCheck(),
-      },
-    ],
-  });
-}
-
-function openSaveMenu() {
-  const hasDoc = Boolean(store.doc);
-  const fileCount = store.files.length;
-  const inCompare = hasDoc && store.compareMode && fileCount >= 2;
-  const inPixel = hasDoc && store.viewMode === 'pixel' && hasPixelData(store.doc);
-  const inSr = hasDoc && store.viewMode === 'sr' && isSrDocument(store.doc);
-  const inRaw = hasDoc && store.viewMode === 'raw';
-  const busy = store.isBusy;
-  const canDirectSave = hasDoc && Boolean(store.fileHandle);
-  const canFolderSave = window.isSecureContext && typeof window.showDirectoryPicker === 'function';
-
-  openPopupMenu({
-    triggerEl: btnSaveMenu,
-    anchorEl: saveSplitBtn,
-    className: 'toolbar-menu',
-    items: [
-      ...(inPixel
-        ? [{
-            icon: icons.image(14),
-            label: t('saveMenuExportPng'),
-            action: () => pixelPanel.exportPng(),
-          }, { sep: true }]
-        : []),
-      ...(inSr
-        ? [{
-            icon: icons.fileText(14),
-            label: t('saveMenuExportSr'),
-            action: () => srView.exportMarkdown(),
-          }, { sep: true }]
-        : []),
-      ...(inRaw
-        ? [{
-            icon: icons.code(14),
-            label: t('saveMenuExportRaw', { ext: rawView.getExportExtension() }),
-            action: () => rawView.exportCurrent(),
-          }, { sep: true }]
-        : []),
-      ...(canDirectSave
-        ? [{
-            icon: icons.save(14),
-            label: t('saveMenuOverwrite'),
-            shortcut: 'Ctrl+S',
-            disabled: inCompare || busy,
-            action: () => fileIo.saveDocumentDirect(),
-          }]
-        : []),
-      {
-        icon: icons.download(14),
-        label: t('saveMenuSaveAs'),
-        shortcut: canDirectSave ? 'Ctrl+Shift+S' : 'Ctrl+S',
-        disabled: !hasDoc || inCompare || busy,
-        action: () => fileIo.saveDocumentAs(),
-      },
-      { sep: true },
-      {
-        icon: icons.folderOpen(14),
-        label: t('saveMenuAllFolder', { n: fileCount }),
-        title: canFolderSave ? '' : t('saveMenuAllFolderUnsupported'),
-        disabled: fileCount < 2 || busy || !canFolderSave,
-        action: () => fileIo.saveAllToFolder(),
-      },
-      {
-        icon: icons.archive(14),
-        label: t('saveMenuAllZip', { n: fileCount }),
-        disabled: fileCount < 2 || busy,
-        action: () => fileIo.saveAllAsZip(),
-      },
-    ],
-  });
-}
-
-btnUndo.addEventListener('click', () => store.undo());
-btnRedo.addEventListener('click', () => store.redo());
-btnEditMenu.addEventListener('click', () => openEditMenu());
-btnDiff.addEventListener('click', () => modals.openDiff());
+btnUndo.addEventListener('click', () => workspace.runCommand('undo'));
+btnRedo.addEventListener('click', () => workspace.runCommand('redo'));
+btnEditMenu.addEventListener('click', () => openPopupMenu({
+  triggerEl: btnEditMenu,
+  anchorEl: btnEditMenu,
+  className: 'toolbar-menu',
+  items: workspace.getEditMenuItems(),
+}));
+btnDiff.addEventListener('click', () => workspace.runCommand('diff'));
 btnSaveMain.addEventListener('click', () => {
   closePopupMenu();
-  if (store.fileHandle) fileIo.saveDocumentDirect();
-  else fileIo.saveDocumentAs();
+  workspace.saveActive();
 });
-btnSaveMenu.addEventListener('click', () => openSaveMenu());
-btnSettings.addEventListener('click', () => modals.openSettings());
+btnSaveMenu.addEventListener('click', () => openPopupMenu({
+  triggerEl: btnSaveMenu,
+  anchorEl: saveSplitBtn,
+  className: 'toolbar-menu',
+  items: workspace.getSaveMenuItems(),
+}));
+btnSettings.addEventListener('click', () => workspace.runCommand('settings'));
 
 mobileNav.addEventListener('click', (e) => {
   const tab = e.target.closest('.mob-tab');
-  if (!tab) return;
-  const nextTab = tab.dataset.mobTab;
-  if (store.viewMode !== 'tree' && nextTab !== 'files') {
-    store.setViewMode('tree');
-  }
-  store.setMobileTab(nextTab);
+  if (tab) workspace.selectMobileTab(tab.dataset.mobTab);
 });
 
 searchInput.addEventListener('input', () => {
@@ -763,297 +683,20 @@ filterChips.addEventListener('click', (e) => {
 btnExpandAll.addEventListener('click', () => store.expandAll());
 btnCollapseAll.addEventListener('click', () => store.collapseAll());
 
-function buildCommandPaletteItems() {
-  const hasDoc = Boolean(store.doc);
-  const fileCount = store.files.length;
-  const hasPixel = hasDoc && hasPixelData(store.doc);
-  const isSr = hasDoc && isSrDocument(store.doc);
-  const inCompare = hasDoc && store.viewMode === 'compare' && fileCount >= 2;
-  const busy = store.isBusy;
-  const items = [
-    {
-      id: 'open',
-      icon: icons.folderOpen(14),
-      label: t('btnOpen'),
-      keywords: 'open file dcm load',
-      shortcut: 'Ctrl+O',
-      action: () => fileIo.openFileDialog(),
-    },
-    {
-      id: 'sample',
-      icon: icons.sparkles(14),
-      label: t('welcomeBtnSample'),
-      keywords: 'sample ct demo test',
-      action: () => fileIo.loadSampleDicom(),
-    },
-  ];
-
-  if (hasDoc) {
-    items.push(
-      {
-        id: 'view-tree',
-        icon: icons.tree(14),
-        label: t('viewModeTree'),
-        keywords: 'tree tags inspector view',
-        action: () => store.setViewMode('tree'),
-      },
-      ...(hasPixel
-        ? [{
-            id: 'view-pixel',
-            icon: icons.image(14),
-            label: t('viewModePixel'),
-            keywords: 'pixel image viewer preview full',
-            action: () => store.setViewMode('pixel'),
-          }]
-        : []),
-      ...(isSr
-        ? [{
-            id: 'view-sr',
-            icon: icons.fileText(14),
-            label: t('viewModeSr'),
-            keywords: 'sr structured report clinical',
-            action: () => store.setViewMode('sr'),
-          }]
-        : []),
-      {
-        id: 'view-raw',
-        icon: icons.code(14),
-        label: t('viewModeRaw'),
-        keywords: 'raw dcmdump json hex',
-        action: () => store.setViewMode('raw'),
-      },
-      ...(fileCount >= 2
-        ? [{
-            id: 'view-compare',
-            icon: icons.compare(14),
-            label: t('btnCompare'),
-            keywords: 'compare diff side by side',
-            action: () => store.setViewMode('compare'),
-          }]
-        : []),
-      ...(!inCompare && !busy
-        ? [
-            {
-              id: 'add-tag',
-              icon: icons.plus(14),
-              label: t('btnAddTag'),
-              keywords: 'add new tag element',
-              action: () => modals.openAddTag(null),
-            },
-            {
-              id: 'batch-edit',
-              icon: icons.sliders(14),
-              label: t('fileListBatchEdit'),
-              keywords: 'batch multi file edit',
-              action: () => modals.openBatchEdit(),
-            },
-            {
-              id: 'anonymize',
-              icon: icons.shield(14),
-              label: t('btnAnonymize'),
-              keywords: 'anonymize phi hipaa deidentify strip',
-              action: () => modals.openAnonymize(),
-            },
-            {
-              id: 'qa-check',
-              icon: icons.checkCircle(14),
-              label: t('btnQaCheck'),
-              keywords: 'qa check validate conformance integrity',
-              action: () => modals.openQaCheck(),
-            },
-            {
-              id: 'diff',
-              icon: icons.diff(14),
-              label: t('btnDiff'),
-              keywords: 'diff changes summary',
-              action: () => modals.openDiff(),
-            },
-          ]
-        : []),
-      {
-        id: 'filter-phi',
-        icon: icons.shield(14),
-        label: t('qaFilterPhiBtn'),
-        keywords: 'phi filter patient privacy',
-        action: () => {
-          if (store.viewMode !== 'tree') store.setViewMode('tree');
-          store.setSearchQuery('');
-          store.setFilterMode('phi');
-        },
-      },
-      ...(hasPixel
-        ? [{
-            id: 'export-pixel-png',
-            icon: icons.download(14),
-            label: t('saveMenuExportPng'),
-            keywords: 'pixel png image export screenshot',
-            action: () => pixelPanel.exportPng(),
-          }]
-        : []),
-      ...(isSr
-        ? [{
-            id: 'export-sr-md',
-            icon: icons.download(14),
-            label: t('saveMenuExportSr'),
-            keywords: 'sr markdown export report',
-            action: () => {
-              if (store.viewMode !== 'sr') store.setViewMode('sr');
-              srView.exportMarkdown();
-            },
-          }]
-        : []),
-      ...(!inCompare && !busy
-        ? [
-            ...(store.fileHandle
-              ? [{
-                  id: 'save-direct',
-                  icon: icons.save(14),
-                  label: t('saveMenuOverwrite'),
-                  keywords: 'save overwrite direct dcm',
-                  shortcut: 'Ctrl+S',
-                  action: () => fileIo.saveDocumentDirect(),
-                }]
-              : []),
-            {
-              id: 'save-as',
-              icon: icons.download(14),
-              label: t('saveMenuSaveAs'),
-              keywords: 'save as export download dcm',
-              shortcut: store.fileHandle ? 'Ctrl+Shift+S' : 'Ctrl+S',
-              action: () => fileIo.saveDocumentAs(),
-            },
-          ]
-        : []),
-    );
-  }
-
-  items.push(
-    {
-      id: 'toggle-theme',
-      icon: store.theme === 'dark' ? icons.sun(14) : icons.moon(14),
-      label: store.theme === 'dark' ? t('settingsThemeLight') : t('settingsThemeDark'),
-      keywords: 'theme dark light mode',
-      action: () => store.setTheme(store.theme === 'dark' ? 'light' : 'dark'),
-    },
-    {
-      id: 'toggle-ui',
-      icon: store.uiStyle === 'modern' ? icons.code(14) : icons.layers(14),
-      label: store.uiStyle === 'modern' ? t('settingsUiRaw') : t('settingsUiModern'),
-      keywords: 'ui style modern terminal raw',
-      action: () => store.setUiStyle(store.uiStyle === 'modern' ? 'raw' : 'modern'),
-    },
-    {
-      id: 'settings',
-      icon: icons.settings(14),
-      label: t('modalSettingsTitle'),
-      keywords: 'settings preferences language shortcuts',
-      shortcut: 'Ctrl+,',
-      action: () => modals.openSettings(),
-    }
-  );
-  return items;
-}
-
-// Global keyboard shortcuts
 window.addEventListener('keydown', (e) => {
-  if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.getModifierState?.('AltGraph')) return;
-  const mod = e.ctrlKey || e.metaKey;
-  if (mod && !e.altKey && !e.shiftKey && (e.code === 'KeyK' || e.key.toLowerCase() === 'k')) {
-    if (e.repeat) return;
-    if (modals.isCommandPaletteOpen()) {
-      e.preventDefault();
-      modals.close();
-      return;
-    }
-    if (modalRoot.classList.contains('hidden')) {
-      e.preventDefault();
-      closePopupMenu();
-      modals.openCommandPalette(buildCommandPaletteItems());
-      return;
-    }
+  let modal = null;
+  if (!modalRoot.classList.contains('hidden')) {
+    modal = modals.isCommandPaletteOpen() ? 'palette' : modals.isSettingsOpen() ? 'settings' : 'other';
   }
-  if (mod && !e.altKey && !e.shiftKey && (e.code === 'Comma' || e.key === ',')) {
-    if (e.repeat) return;
-    if (modals.isSettingsOpen()) {
-      e.preventDefault();
-      modals.close();
-      return;
-    }
-    if (modalRoot.classList.contains('hidden')) {
-      e.preventDefault();
-      closePopupMenu();
-      modals.openSettings();
-      return;
-    }
-  }
-  if (!modalRoot.classList.contains('hidden')) return;
-  if (e.key === 'Escape' && store.viewMode !== 'tree' && !e.target?.closest?.('input, textarea, select')) {
-    e.preventDefault();
-    store.setViewMode('tree');
-    return;
-  }
-  if (
-    e.altKey &&
-    !e.ctrlKey &&
-    !e.metaKey &&
-    !e.shiftKey &&
-    (e.code === 'KeyW' || e.key.toLowerCase() === 'w')
-  ) {
-    if (e.repeat) return;
-    if (
-      e.target?.closest?.(
-        'input:not([type="checkbox"]):not([type="radio"]):not([type="button"]), textarea, select, [contenteditable]'
-      )
-    ) {
-      return;
-    }
-    if (store.compareMode || store.activeFileId) {
-      e.preventDefault();
-      fileTabs.closeActiveTab();
-    }
-    return;
-  }
-  if (!mod || e.altKey) return;
-  const key = e.key.toLowerCase();
-  const code = e.code;
-
-  if (code === 'KeyO' || key === 'o') {
-    e.preventDefault();
-    fileIo.openFileDialog();
-  } else if ((code === 'KeyS' || key === 's') && store.doc) {
-    e.preventDefault();
-    if (store.compareMode || store.isBusy) return;
-    const active = document.activeElement;
-    if (active?.matches('.inline-edit-input') && treeBody.contains(active)) active.blur();
-    if (e.shiftKey || !store.fileHandle) fileIo.saveDocumentAs();
-    else fileIo.saveDocumentDirect();
-  } else if ((code === 'KeyF' || key === 'f') && store.doc) {
-    if (store.viewMode === 'pixel') return;
-    e.preventDefault();
-    if (store.compareMode) {
-      compareView.focusSearch();
-    } else if (store.viewMode === 'sr') {
-      srView.focusSearch();
-    } else if (store.viewMode === 'raw') {
-      rawView.focusSearch();
-    } else {
-      searchInput.focus();
-      searchInput.select();
-    }
-  } else if ((code === 'KeyZ' || key === 'z') && store.doc && !store.compareMode) {
-    const tag = document.activeElement?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || document.activeElement?.isContentEditable) return;
-    if (store.isBusy) return;
-    e.preventDefault();
-    if (e.shiftKey) store.redo();
-    else store.undo();
-  } else if ((code === 'KeyY' || key === 'y') && store.doc && !store.compareMode) {
-    const tag = document.activeElement?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || document.activeElement?.isContentEditable) return;
-    if (store.isBusy) return;
-    e.preventDefault();
-    store.redo();
-  }
+  const active = document.activeElement;
+  workspace.handleKeyDown(e, {
+    modal,
+    inTextEditor: active?.tagName === 'INPUT' || active?.tagName === 'TEXTAREA' || active?.isContentEditable,
+    inFormControl: Boolean(e.target?.closest?.('input, textarea, select')),
+    inCloseTabInput: Boolean(e.target?.closest?.(
+      'input:not([type="checkbox"]):not([type="radio"]):not([type="button"]), textarea, select, [contenteditable]'
+    )),
+  });
 });
 
 // Resizer between tree pane and side pane
@@ -1159,7 +802,7 @@ treeTableHeader.addEventListener('dblclick', (e) => {
 applyTheme();
 applyUiStyle();
 applyLanguage();
-updateToolbarAndHeader();
+updateToolbarAndHeader(workspace.getViewState());
 fileListPanel.render();
 fileTabs.render();
 inspector.render();

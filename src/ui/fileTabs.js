@@ -30,7 +30,7 @@ export class FileTabsBar {
    * @param {HTMLElement} container
    * @param {import('../state/store.js').AppStore} store
    * @param {{
-   *   onSwitchError?: (err: Error, entry: any) => void,
+   *   onSwitchFile?: (fileId: string) => Promise<boolean>,
    *   onCloseFile?: (fileId: string) => Promise<unknown>,
    *   onCloseFiles?: (fileIds: string[]) => Promise<unknown>,
    * }} callbacks
@@ -149,26 +149,6 @@ export class FileTabsBar {
     }
   }
 
-  async closeActiveTab() {
-    if (this.store.compareMode) {
-      this.store.exitCompareMode();
-      return;
-    }
-    if (this.store.activeFileId) {
-      await this.callbacks.onCloseFile?.(this.store.activeFileId);
-    }
-  }
-
-  async _activateFileTab(fileId) {
-    const entry = this.store.files.find((f) => f.id === fileId) || null;
-    try {
-      await this.store.switchToFile(fileId);
-    } catch (err) {
-      this.callbacks.onSwitchError?.(err, entry);
-      this.render();
-    }
-  }
-
   async _onKeyDown(e) {
     if (e.target.closest('button')) return;
     const tab = e.target.closest('.file-tab');
@@ -193,7 +173,7 @@ export class FileTabsBar {
       e.preventDefault();
       if (tab.dataset.fileId) {
         const fid = tab.dataset.fileId;
-        await this._activateFileTab(fid);
+        await this.callbacks.onSwitchFile?.(fid);
         this.container.querySelector(`.file-tab[data-file-id="${fid}"]`)?.focus();
       }
       return;
@@ -216,7 +196,7 @@ export class FileTabsBar {
 
     const tab = e.target.closest('.file-tab[data-file-id]');
     if (!tab) return;
-    await this._activateFileTab(tab.dataset.fileId);
+    await this.callbacks.onSwitchFile?.(tab.dataset.fileId);
   }
 
   async _onAuxClick(e) {
