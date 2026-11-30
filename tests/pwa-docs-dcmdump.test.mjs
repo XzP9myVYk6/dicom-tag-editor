@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
 import { formatDcmDump, formatDicomJson } from '../src/dicom/dcmdump.js';
 import { parseDicomBuffer } from '../src/dicom/parser.js';
+import { runDicomQaCheck } from '../src/dicom/qaChecker.js';
 import { generateSampleDicomBuffer } from '../src/dicom/sampleGenerator.js';
 import { extractSrDocument, formatSrMarkdown, isSrDocument } from '../src/dicom/srParser.js';
 
@@ -423,6 +424,7 @@ test('GLOSSARY.md defines core domain terms without implementation file leaks an
     'De-identification',
     'PHI Profile',
     'Structured Report (SR)',
+    'Pixel Viewport',
     'Window/Level',
     'Overlay Plane',
     'Read-Only Tag',
@@ -700,4 +702,168 @@ test('extractSrDocument and formatSrMarkdown parse nested SR content trees and r
   assert.match(md, /^  - \*\*\[TEXT\]\*\* CONTAINS Finding: No acute cardiopulmonary abnormality\.$/m);
   assert.match(md, /^  - \*\*\[NUM\]\*\* CONTAINS Length: 12\.5 mm \(millimeter\)$/m);
   assert.match(md, /^  - \*\*\[SCOORD\]\*\* SCOORD: POLYLINE \(3 pt\(s\) \[10\.0, 20\.0, 30\.0, 40\.0, …\]\)$/m);
+});
+
+function collectSourceFiles(dirUrl, ext = '.js') {
+  const files = [];
+  for (const entry of readdirSync(dirUrl, { withFileTypes: true })) {
+    const childUrl = new URL(entry.name + (entry.isDirectory() ? '/' : ''), dirUrl);
+    if (entry.isDirectory()) {
+      files.push(...collectSourceFiles(childUrl, ext));
+    } else if (entry.name.endsWith(ext)) {
+      files.push(childUrl);
+    }
+  }
+  return files;
+}
+
+test('architectural guards prevent reintroduction of removed leak/duplication patterns and reverse IO->UI imports', () => {
+  const srcFiles = collectSourceFiles(new URL('src/', ROOT), '.js');
+  assert.ok(srcFiles.length > 0, 'Expected JS source files under src/');
+
+  for (const fileUrl of srcFiles) {
+    const relPath = fileUrl.pathname.slice(ROOT.pathname.length);
+    const source = readFileSync(fileUrl, 'utf8');
+
+    assert.equal(
+      source.includes('readOnlyContextDoc'),
+      false,
+      `${relPath} must not reintroduce global readOnlyContextDoc`
+    );
+    assert.equal(
+      source.includes('lastAnonymizeDateSkips'),
+      false,
+      `${relPath} must not reintroduce side-channel field lastAnonymizeDateSkips`
+    );
+    assert.equal(
+      source.includes('lastAnonymizeUnsafePhiTags'),
+      false,
+      `${relPath} must not reintroduce side-channel field lastAnonymizeUnsafePhiTags`
+    );
+  }
+
+  const rawViewSource = readFileSync(new URL('src/ui/rawView.js', ROOT), 'utf8');
+  assert.equal(
+    rawViewSource.includes('findSerializedLandmarks'),
+    false,
+    'src/ui/rawView.js must not reintroduce duplicate findSerializedLandmarks parser'
+  );
+
+  const ioFiles = collectSourceFiles(new URL('src/io/', ROOT), '.js');
+  assert.ok(ioFiles.length > 0, 'Expected JS source files under src/io/');
+  for (const fileUrl of ioFiles) {
+    const relPath = fileUrl.pathname.slice(ROOT.pathname.length);
+    const source = readFileSync(fileUrl, 'utf8');
+    assert.equal(
+      source.includes('../ui/'),
+      false,
+      `${relPath} must not import or reference ../ui/`
+    );
+  }
+});
+
+test('runDicomQaCheck handles clean sample, missing required tags, raw/DICOMDIR/SR rules, and PHI sequences', async () => {
+  assert.deepEqual(runDicomQaCheck(null), {
+    errors: [],
+    warnings: [],
+    infos: [],
+    phiCount: 0,
+    checkedRules: 0,
+  });
+
+  // 1) Clean generated sample: 0 errors, 0 warnings, PHI advisory present
+  const sampleDoc = await parseDicomBuffer(await generateSampleDicomBuffer(), 'sample_qa.dcm');
+  const cleanQa = runDicomQaCheck(sampleDoc);
+  assert.equal(cleanQa.errors.length, 0);
+  assert.equal(cleanQa.warnings.length, 0);
+  assert.ok(cleanQa.phiCount > 0, 'Generated sample should contain PHI tags');
+  assert.ok(
+    cleanQa.infos.some((i) => i.code === 'qaPhiPresent' && i.params?.count === cleanQa.phiCount),
+    'Clean sample should report qaPhiPresent with matching phiCount'
+  );
+  assert.ok(cleanQa.checkedRules >= 4);
+
+  // 2) Missing required File Meta tag and core dataset tag
+  const implUid = sampleDoc.metaNodes.find((n) => n.tag === '00020012');
+  implUid.status = 'deleted';
+  const modality = sampleDoc.datasetNodes.find((n) => n.tag === '00080060');
+  modality.status = 'deleted';
+  const studyUid = sampleDoc.datasetNodes.find((n) => n.tag === '0020000D');
+  studyUid.value = '   ';
+
+  const missingQa = runDicomQaCheck(sampleDoc);
+  assert.ok(
+    missingQa.errors.some((e) => e.code === 'qaMissingTag' && e.tag === '(0002,0012)'),
+    'Missing File Meta ImplementationClassUID should produce an error'
+  );
+  assert.ok(
+    missingQa.warnings.some((w) => w.code === 'qaMissingTag' && w.tag === '(0008,0060)'),
+    'Deleted Modality should produce a warning'
+  );
+  assert.ok(
+    missingQa.warnings.some((w) => w.code === 'qaMissingTag' && w.tag === '(0020,000D)'),
+    'Blank StudyInstanceUID should produce a warning'
+  );
+
+  // 3) PHI sequence detection (active vs deleted) and raw/SR edge cases
+  const phiSeqDoc = {
+    hasPart10Header: false,
+    metaNodes: [],
+    datasetNodes: [
+      { id: 'n_sopc', tag: '00080016', value: '1.2.840.10008.5.1.4.1.1.88.11', status: 'unchanged', isBinary: false, isSequence: false },
+      { id: 'n_sopi', tag: '00080018', value: '1.2.3.4', status: 'unchanged', isBinary: false, isSequence: false },
+      { id: 'n_study', tag: '0020000D', value: '1.2.3.5', status: 'unchanged', isBinary: false, isSequence: false },
+      { id: 'n_series', tag: '0020000E', value: '1.2.3.6', status: 'unchanged', isBinary: false, isSequence: false },
+      { id: 'n_mod', tag: '00080060', value: 'SR', status: 'unchanged', isBinary: false, isSequence: false },
+      { id: 'n_comp', tag: '0040A491', value: 'DRAFT', status: 'unchanged', isBinary: false, isSequence: false },
+      { id: 'n_verif', tag: '0040A493', value: 'PENDING', status: 'unchanged', isBinary: false, isSequence: false },
+      // Active PHI sequence (ReferringPhysicianIdentificationSequence)
+      {
+        id: 'seq_phi_active',
+        tag: '00080096',
+        vr: 'SQ',
+        status: 'unchanged',
+        isBinary: false,
+        isSequence: true,
+        items: [
+          {
+            children: [
+              { id: 'n_nested_phi', tag: '00100010', value: 'DOE^JOHN', status: 'unchanged', isBinary: false, isSequence: false },
+            ],
+          },
+        ],
+      },
+      // Deleted PHI sequence (must be excluded along with its children)
+      {
+        id: 'seq_phi_deleted',
+        tag: '00101002',
+        vr: 'SQ',
+        status: 'deleted',
+        isBinary: false,
+        isSequence: true,
+        items: [
+          {
+            children: [
+              { id: 'n_deleted_child_phi', tag: '00100020', value: 'P-999', status: 'unchanged', isBinary: false, isSequence: false },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const srPhiQa = runDicomQaCheck(phiSeqDoc);
+  assert.equal(srPhiQa.errors.length, 0);
+  // 3 instance/study/series UIDs + 1 active PHI sequence (0008,0096) + 1 active nested PatientName = 5
+  assert.equal(srPhiQa.phiCount, 5, 'Should count active UIDs, active PHI sequence, and nested PHI tag while excluding deleted PHI sequence');
+  assert.ok(srPhiQa.infos.some((i) => i.code === 'qaRawNoPart10'));
+  assert.ok(srPhiQa.infos.some((i) => i.code === 'qaPhiPresent' && i.params?.count === 5));
+  assert.ok(srPhiQa.warnings.some((w) => w.code === 'qaMissingTag' && w.tag === '(0040,A730)'));
+  assert.ok(srPhiQa.warnings.some((w) => w.code === 'qaSrFlagInvalid' && w.tag === '(0040,A491)'));
+  assert.ok(srPhiQa.warnings.some((w) => w.code === 'qaSrFlagInvalid' && w.tag === '(0040,A493)'));
+
+  // Deleting the active PHI sequence must drop phiCount by 2 (the sequence + its nested child)
+  phiSeqDoc.datasetNodes.find((n) => n.id === 'seq_phi_active').status = 'deleted';
+  const afterDeleteQa = runDicomQaCheck(phiSeqDoc);
+  assert.equal(afterDeleteQa.phiCount, 3);
 });

@@ -66,12 +66,16 @@ _Avoid_: Soft delete, hidden tag, tombstoned tag
 A **DICOM Document** whose **Dataset** encodes a hierarchical clinical document tree inside Content Sequence (`(0040,A730)`), composed of typed nodes such as `CONTAINER`, `TEXT`, `CODE`, and `NUM`.
 _Avoid_: Report view, clinical note, text dump
 
+**Pixel Viewport**:
+The interactive image inspection state for a **DICOM Document**, pairing decoded multi-frame pixel data with **Window/Level**, polarity inversion, zoom, pan, cursor readout, and **Overlay Plane** visibility.
+_Avoid_: Canvas panel, image viewer, preview widget
+
 **Window/Level**:
-The pair of grayscale contrast parameters—Window Width and Window Center—used to map modality pixel intensities (such as Hounsfield Units) onto display luminance.
+The pair of grayscale contrast parameters—Window Width and Window Center—used to map modality pixel intensities (such as Hounsfield Units) onto display luminance inside a **Pixel Viewport**.
 _Avoid_: Brightness/contrast, LUT preset, exposure
 
 **Overlay Plane**:
-A 1-bit graphic or annotation layer stored in an even `60xx` group or embedded in unused pixel bits, composited over rendered image frames.
+A 1-bit graphic or annotation layer stored in an even `60xx` group or embedded in unused pixel bits, composited over rendered image frames in a **Pixel Viewport**.
 _Avoid_: Mask layer, annotation bitmap, graphic channel
 
 ### Privacy & Conformance
