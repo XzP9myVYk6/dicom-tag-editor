@@ -94,6 +94,7 @@ No build step is required.
   ```bash
   node --test tests/*.test.mjs
   ```
+- **Domain Glossary:** See [GLOSSARY.md](./GLOSSARY.md) for the canonical domain terminology used across the editor.
 
 ## Deployment (GitHub Pages)
 

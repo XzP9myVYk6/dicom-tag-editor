@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm';
 import { formatDcmDump, formatDicomJson } from '../src/dicom/dcmdump.js';
 import { parseDicomBuffer } from '../src/dicom/parser.js';
 import { generateSampleDicomBuffer } from '../src/dicom/sampleGenerator.js';
+import { extractSrDocument, formatSrMarkdown, isSrDocument } from '../src/dicom/srParser.js';
 
 const ROOT = new URL('../', import.meta.url);
 
@@ -401,4 +402,302 @@ test('README, manifest.webmanifest, index.html JSON-LD, and deploy.yml stay cons
   assert.match(deployYml, /dateModified/);
   assert.match(deployYml, /<lastmod>/);
   assert.match(deployYml, /CACHE_VERSION/);
+});
+
+test('GLOSSARY.md defines core domain terms without implementation file leaks and is linked from README.md', () => {
+  const glossary = readFileSync(new URL('GLOSSARY.md', ROOT), 'utf8');
+  assert.ok(glossary.trim().length > 0, 'GLOSSARY.md should not be empty');
+  assert.match(glossary, /^## Language$/m);
+  assert.match(glossary, /^_Avoid_:/m);
+
+  const requiredTerms = [
+    'DICOM Document',
+    'Document Session',
+    'Workspace',
+    'File Meta',
+    'Dataset',
+    'Tag Node',
+    'Sequence (SQ)',
+    'Transfer Syntax',
+    'Save Baseline',
+    'De-identification',
+    'PHI Profile',
+    'Structured Report (SR)',
+    'Window/Level',
+    'Overlay Plane',
+    'Read-Only Tag',
+  ];
+  for (const term of requiredTerms) {
+    assert.ok(
+      glossary.includes(`**${term}**:`),
+      `GLOSSARY.md should define **${term}**:`
+    );
+  }
+
+  assert.equal(/\b[\w/-]+\.(?:js|mjs|css|html)\b/i.test(glossary), false, 'GLOSSARY.md must not reference implementation filenames');
+
+  const readme = readFileSync(new URL('README.md', ROOT), 'utf8');
+  assert.match(readme, /\[GLOSSARY\.md\]\(\.\/GLOSSARY\.md\)/);
+});
+
+test('isSrDocument detects SR documents by ContentSequence, Modality, or SR SOP Class UID and ignores deleted sequences', () => {
+  assert.equal(isSrDocument(null), false);
+  assert.equal(isSrDocument({ datasetNodes: [] }), false);
+
+  assert.equal(
+    isSrDocument({
+      datasetNodes: [
+        { tag: '00080060', value: 'CT', status: 'unchanged', isSequence: false, isBinary: false },
+        { tag: '00080016', value: '1.2.840.10008.5.1.4.1.1.2', status: 'unchanged', isSequence: false, isBinary: false },
+      ],
+    }),
+    false
+  );
+
+  assert.equal(
+    isSrDocument({
+      datasetNodes: [
+        { tag: '0040A730', isSequence: true, status: 'deleted', items: [] },
+      ],
+    }),
+    false
+  );
+
+  assert.equal(
+    isSrDocument({
+      datasetNodes: [
+        { tag: '0040A730', isSequence: true, status: 'unchanged', items: [] },
+      ],
+    }),
+    true
+  );
+
+  assert.equal(
+    isSrDocument({
+      datasetNodes: [
+        { tag: '00080060', value: 'sr', status: 'unchanged', isSequence: false, isBinary: false },
+      ],
+    }),
+    true
+  );
+
+  assert.equal(
+    isSrDocument({
+      datasetNodes: [
+        { tag: '00080016', value: '1.2.840.10008.5.1.4.1.1.88.22', status: 'unchanged', isSequence: false, isBinary: false },
+      ],
+    }),
+    true
+  );
+});
+
+test('extractSrDocument and formatSrMarkdown parse nested SR content trees and render Markdown', () => {
+  assert.equal(extractSrDocument(null), null);
+  assert.equal(formatSrMarkdown(null), '');
+
+  const node = (tag, value, extra = {}) => ({
+    id: extra.id || `id_${tag}_${Math.random().toString(36).slice(2, 6)}`,
+    tag,
+    value,
+    status: extra.status || 'unchanged',
+    isBinary: false,
+    isSequence: false,
+    ...extra,
+  });
+  const seq = (tag, items, extra = {}) => ({
+    id: extra.id || `seq_${tag}`,
+    tag,
+    status: extra.status || 'unchanged',
+    isBinary: false,
+    isSequence: true,
+    items,
+  });
+  const codeSeq = (tag, codeValue, scheme, meaning) =>
+    seq(tag, [{
+      id: `item_${tag}_${codeValue}`,
+      children: [
+        node('00080100', codeValue),
+        node('00080102', scheme),
+        node('00080104', meaning),
+      ],
+    }]);
+
+  const doc = {
+    datasetNodes: [
+      node('00080016', '1.2.840.10008.5.1.4.1.1.88.22'),
+      node('00080023', '20260415'),
+      node('00080033', '093045'),
+      node('00100010', 'DOE^JANE'),
+      node('00100020', 'P-1001'),
+      node('0040A491', 'COMPLETE'),
+      node('0040A493', 'VERIFIED'),
+      codeSeq('0040A043', '18748-4', 'LN', 'Diagnostic Imaging Report'),
+      seq('0040A730', [
+        {
+          id: 'item_findings',
+          children: [
+            node('0040A040', 'CONTAINER'),
+            node('0040A010', 'CONTAINS'),
+            node('0040A050', 'SEPARATE'),
+            codeSeq('0040A043', '121070', 'DCM', 'Findings'),
+            seq('0040A730', [
+              {
+                id: 'item_text',
+                children: [
+                  node('0040A040', 'TEXT'),
+                  node('0040A010', 'CONTAINS'),
+                  codeSeq('0040A043', '121071', 'DCM', 'Finding'),
+                  node('0040A160', 'No acute cardiopulmonary abnormality.', { id: 'text_val_node' }),
+                ],
+              },
+              {
+                id: 'item_code',
+                children: [
+                  node('0040A040', 'CODE'),
+                  node('0040A010', 'CONTAINS'),
+                  codeSeq('0040A043', '111001', 'DCM', 'Algorithm'),
+                  codeSeq('0040A168', 'M-00100', 'SRT', 'Normal'),
+                ],
+              },
+              {
+                id: 'item_num',
+                children: [
+                  node('0040A040', 'NUM'),
+                  node('0040A010', 'CONTAINS'),
+                  codeSeq('0040A043', '410668003', 'SCT', 'Length'),
+                  seq('0040A300', [{
+                    id: 'meas_1',
+                    children: [
+                      node('0040A30A', '12.5', { id: 'num_val_node' }),
+                      codeSeq('004008EA', 'mm', 'UCUM', 'millimeter'),
+                    ],
+                  }]),
+                ],
+              },
+              {
+                id: 'item_num_qual',
+                children: [
+                  node('0040A040', 'NUM'),
+                  node('0040A010', 'CONTAINS'),
+                  codeSeq('0040A043', '410668004', 'SCT', 'Width'),
+                  codeSeq('0040A301', '114006', 'DCM', 'Measurement failure'),
+                ],
+              },
+              {
+                id: 'item_pname',
+                children: [
+                  node('0040A040', 'PNAME'),
+                  node('0040A010', 'HAS OBS CONTEXT'),
+                  codeSeq('0040A043', '121008', 'DCM', 'Person Observer Name'),
+                  node('0040A123', 'SMITH^JOHN'),
+                ],
+              },
+              {
+                id: 'item_date',
+                children: [
+                  node('0040A040', 'DATE'),
+                  codeSeq('0040A043', '111526', 'DCM', 'DateTime Started'),
+                  node('0040A121', '20260414'),
+                ],
+              },
+              {
+                id: 'item_time',
+                children: [
+                  node('0040A040', 'TIME'),
+                  codeSeq('0040A043', '111527', 'DCM', 'Time Started'),
+                  node('0040A122', '081530'),
+                ],
+              },
+              {
+                id: 'item_uidref',
+                children: [
+                  node('0040A040', 'UIDREF'),
+                  codeSeq('0040A043', '112002', 'DCM', 'Series Instance UID'),
+                  node('0040A124', '1.2.840.10008.5.1.4.1.1.2'),
+                ],
+              },
+              {
+                id: 'item_image',
+                children: [
+                  node('0040A040', 'IMAGE'),
+                  node('0040A010', 'INFERRED FROM'),
+                  seq('00081199', [
+                    {
+                      id: 'ref_1',
+                      children: [
+                        node('00081150', '1.2.840.10008.5.1.4.1.1.2'),
+                        node('00081155', '1.2.3.4.5'),
+                        node('00081160', '3'),
+                      ],
+                    },
+                    {
+                      id: 'ref_2',
+                      children: [
+                        node('00081150', '1.2.840.10008.5.1.4.1.1.2'),
+                        node('00081155', '1.2.3.4.6'),
+                      ],
+                    },
+                  ]),
+                ],
+              },
+              {
+                id: 'item_scoord',
+                children: [
+                  node('0040A040', 'SCOORD'),
+                  node('00700023', 'POLYLINE'),
+                  node('00700022', '10\\20\\30\\40\\50\\60'),
+                ],
+              },
+            ]),
+          ],
+        },
+      ]),
+    ],
+  };
+
+  const sr = extractSrDocument(doc);
+  assert.equal(sr.title, 'Diagnostic Imaging Report');
+  assert.equal(sr.titleCode, 'Diagnostic Imaging Report (18748-4, LN)');
+  assert.equal(sr.completionFlag, 'COMPLETE');
+  assert.equal(sr.verificationFlag, 'VERIFIED');
+  assert.equal(sr.contentDate, '2026-04-15');
+  assert.equal(sr.contentTime, '09:30:45');
+  assert.equal(sr.patientName, 'DOE^JANE');
+  assert.equal(sr.patientId, 'P-1001');
+  assert.equal(sr.totalCount, 11);
+
+  const root = sr.items[0];
+  assert.equal(root.valueType, 'CONTAINER');
+  assert.equal(root.valueDetail, 'SEPARATE');
+  assert.equal(root.children.length, 10);
+
+  const [textItem, codeItem, numItem, numQualItem, pnameItem, dateItem, timeItem, uidItem, imgItem, scoordItem] = root.children;
+  assert.equal(textItem.valueText, 'No acute cardiopulmonary abnormality.');
+  assert.equal(textItem.jumpNodeId, 'text_val_node');
+  assert.equal(codeItem.valueText, 'Normal');
+  assert.equal(codeItem.valueDetail, 'M-00100, SRT');
+  assert.equal(numItem.valueText, '12.5 mm');
+  assert.equal(numItem.valueDetail, 'millimeter');
+  assert.equal(numItem.jumpNodeId, 'num_val_node');
+  assert.equal(numQualItem.valueText, 'Measurement failure (114006, DCM)');
+  assert.equal(pnameItem.valueText, 'SMITH^JOHN');
+  assert.equal(dateItem.valueText, '2026-04-14');
+  assert.equal(timeItem.valueText, '08:15:30');
+  assert.equal(uidItem.valueText, '1.2.840.10008.5.1.4.1.1.2');
+  assert.match(uidItem.valueDetail, /CT Image Storage/i);
+  assert.equal(imgItem.valueText, '1.2.3.4.5');
+  assert.match(imgItem.valueDetail, /CT Image Storage.*Frame 3.*\+1 more/);
+  assert.equal(scoordItem.valueText, 'POLYLINE');
+  assert.equal(scoordItem.valueDetail, '3 pt(s) [10.0, 20.0, 30.0, 40.0, …]');
+
+  const md = formatSrMarkdown(sr, 'report.dcm');
+  assert.match(md, /^# Diagnostic Imaging Report/m);
+  assert.match(md, /^- \*\*File:\*\* report\.dcm$/m);
+  assert.match(md, /^- \*\*Status:\*\* COMPLETE \/ VERIFIED$/m);
+  assert.match(md, /^- \*\*Content Date\/Time:\*\* 2026-04-15 09:30:45$/m);
+  assert.match(md, /^- \*\*Patient:\*\* DOE\^JANE \(P-1001\)$/m);
+  assert.match(md, /^- \*\*\[CONTAINER\]\*\* CONTAINS Findings: SEPARATE$/m);
+  assert.match(md, /^  - \*\*\[TEXT\]\*\* CONTAINS Finding: No acute cardiopulmonary abnormality\.$/m);
+  assert.match(md, /^  - \*\*\[NUM\]\*\* CONTAINS Length: 12\.5 mm \(millimeter\)$/m);
+  assert.match(md, /^  - \*\*\[SCOORD\]\*\* SCOORD: POLYLINE \(3 pt\(s\) \[10\.0, 20\.0, 30\.0, 40\.0, …\]\)$/m);
 });
