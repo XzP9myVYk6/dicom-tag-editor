@@ -6,32 +6,20 @@
  *  - Batch Folder Save (showDirectoryPicker) & zero-dependency ZIP export
  *  - Safe recursive folder Drag & Drop (zero getAsFileSystemHandle)
  *  - OS File Handler (PWA launchQueue)
+ *  - Dirty-aware file close confirmations
+ *
+ * Every platform touchpoint (pickers, <input>, drag & drop, launchQueue, confirm, downloads) goes
+ * through an injected PlatformIoPort (see platformIo.js); busy state is owned by store.runBusy().
  */
 
 import { parseDicomBuffer } from '../dicom/parser.js';
 import { writeDicomDocument } from '../dicom/writer.js';
 import { generateSampleDicomBuffer } from '../dicom/sampleGenerator.js';
+import { countDocChanges, countDocInvalid } from '../dicom/documentSession.js';
 import { buildZipArchive } from '../utils/zipWriter.js';
-import { downloadBlobBytes, stripDicomBaseName } from '../utils/uiHelpers.js';
-import { INTERNAL_FILE_DRAG_MIME } from '../ui/compareView.js';
+import { stripDicomBaseName } from '../utils/uiHelpers.js';
+import { createBrowserIoAdapter, fileToItem } from './platformIo.js';
 import { t } from '../i18n.js';
-
-function countDocInvalid(doc) {
-  if (!doc) return 0;
-  let invalid = 0;
-  const walk = (nodes) => {
-    for (const n of nodes || []) {
-      if (n.status === 'deleted') continue;
-      if (n.validation && !n.validation.valid) invalid++;
-      if (n.isSequence && n.items) {
-        for (const item of n.items) walk(item.children);
-      }
-    }
-  };
-  walk(doc.metaNodes);
-  walk(doc.datasetNodes);
-  return invalid;
-}
 
 async function getTargetType(dirHandle, fileName) {
   try {
@@ -44,7 +32,7 @@ async function getTargetType(dirHandle, fileName) {
   }
 }
 
-async function resolveTargetFileName(targetDir, relPath, fileName, usedPaths, overwriteState) {
+async function resolveTargetFileName(targetDir, relPath, fileName, usedPaths, overwriteState, confirm) {
   const dirPrefix = relPath.slice(0, -fileName.length);
   const dot = fileName.lastIndexOf('.');
   const hasExt = dot > 0;
@@ -58,7 +46,7 @@ async function resolveTargetFileName(targetDir, relPath, fileName, usedPaths, ov
     if (usedPaths.has(key)) continue;
     const type = await getTargetType(targetDir, candidate);
     if (type === 'file' && overwriteState.decision === null) {
-      overwriteState.decision = window.confirm(t('confirmFolderOverwrite', { name: path }));
+      overwriteState.decision = confirm(t('confirmFolderOverwrite', { name: path }));
     }
     if (!type || (type === 'file' && overwriteState.decision)) {
       usedPaths.add(key);
@@ -109,78 +97,26 @@ export const SAVE_PICKER_TYPES = [
   { description: 'DICOM File (.dcm, .dicom)', accept: { 'application/dicom': ['.dcm', '.dicom'] } },
 ];
 
-// Returns null when the picker is unavailable or refused (e.g. SecurityError); the caller then falls
-// back to a browser download, whose completion cannot be confirmed.
-async function pickSaveFileHandle(suggestedName) {
-  if (!window.isSecureContext || typeof window.showSaveFilePicker !== 'function') return null;
-  try {
-    return await window.showSaveFilePicker({ suggestedName, types: SAVE_PICKER_TYPES });
-  } catch (err) {
-    if (err.name === 'AbortError') throw err;
-    return null;
-  }
-}
-
-function readEntryRecursive(entry, prefix = '') {
-  return new Promise((resolve) => {
-    if (entry.isFile) {
-      entry.file(
-        (file) => {
-          // Skip hidden OS junk files like .DS_Store / Thumbs.db / desktop.ini
-          if (/^(\.|thumbs\.db$|desktop\.ini$)/i.test(file.name)) {
-            resolve([]);
-            return;
-          }
-          resolve([{ name: prefix ? `${prefix}/${file.name}` : file.name, size: file.size, sourceFile: file, fileHandle: null }]);
-        },
-        () => resolve([])
-      );
-    } else if (entry.isDirectory) {
-      const reader = entry.createReader();
-      const collected = [];
-      const readBatch = () => {
-        reader.readEntries(
-          async (entries) => {
-            if (!entries || entries.length === 0) {
-              resolve(collected);
-              return;
-            }
-            for (const child of entries) {
-              const childPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
-              const sub = await readEntryRecursive(child, childPrefix);
-              collected.push(...sub);
-            }
-            readBatch();
-          },
-          () => resolve(collected)
-        );
-      };
-      readBatch();
-    } else {
-      resolve([]);
-    }
-  });
-}
-
 /**
- * Create the local file I/O controller bound to the app store and DOM hooks.
+ * Create the local file I/O controller bound to the app store and a platform adapter.
  * @param {{
  *   store: import('../state/store.js').AppStore,
- *   modals: import('../ui/modals.js').ModalManager,
- *   fileInput: HTMLInputElement,
- *   dragOverlay: HTMLElement,
+ *   modals: { openFileError: (failures: Array<any>) => void },
+ *   fileInput?: HTMLInputElement,
+ *   dragOverlay?: HTMLElement,
+ *   platform?: import('./platformIo.js').PlatformIoPort,
  *   showToast: (msg: string, type?: string) => void,
- *   onBusyChange?: () => void,
  * }} deps
  */
-export function createFileIoController({ store, modals, fileInput, dragOverlay, showToast, onBusyChange }) {
+export function createFileIoController({ store, modals, fileInput, dragOverlay, platform, showToast }) {
+  const io = platform || createBrowserIoAdapter({ fileInput, dragOverlay });
+  const confirm = (message) => io.confirm(message);
   let fileInputAppendMode = true;
-  let saveInProgress = false;
 
   function confirmInvalidBeforeSave(doc) {
     const invalid = countDocInvalid(doc);
     if (invalid > 0) {
-      return window.confirm(t('confirmInvalidSave', { count: invalid }));
+      return confirm(t('confirmInvalidSave', { count: invalid }));
     }
     return true;
   }
@@ -197,25 +133,60 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
       }
     }
     if (totalInvalid > 0) {
-      return window.confirm(t('confirmInvalidBatchSave', { count: totalInvalid, files: affectedFiles }));
+      return confirm(t('confirmInvalidBatchSave', { count: totalInvalid, files: affectedFiles }));
     }
     return true;
   }
 
+  // Single busy source of truth: store.runBusy() locks edits, closes and other saves while it runs.
   async function runSave(task) {
-    if (saveInProgress || store.isBusy) return;
-    saveInProgress = true;
+    if (store.isBusy) return;
     try {
-      onBusyChange?.();
-      return await task();
+      return await store.runBusy(task);
     } catch (err) {
       if (err.name !== 'AbortError') {
         console.error(err);
         showToast(t('toastSaveErr', { msg: err.message }), 'error');
       }
     } finally {
-      saveInProgress = false;
-      store.emit('save');
+      try { store.emit('save'); } catch (err) { console.error(err); }
+    }
+  }
+
+  // Returns null when the picker is unavailable or refused (e.g. SecurityError); the caller then falls
+  // back to a browser download, whose completion cannot be confirmed. AbortError (user cancel) propagates.
+  async function pickSaveFileHandle(suggestedName) {
+    if (!io.canPickSaveFile()) return null;
+    try {
+      return await io.pickSaveFile({ suggestedName, types: SAVE_PICKER_TYPES });
+    } catch (err) {
+      if (err.name === 'AbortError') throw err;
+      return null;
+    }
+  }
+
+  async function readFileHandles(handles) {
+    const items = [];
+    const failures = [];
+    for (const handle of handles) {
+      try {
+        const file = await handle.getFile();
+        items.push(fileToItem(file, handle));
+      } catch (err) {
+        console.warn('Failed to read file handle:', err);
+        failures.push({ fileName: handle?.name || 'unknown', size: null, error: err });
+      }
+    }
+    return { items, failures };
+  }
+
+  async function loadFromHandles(handles) {
+    const { items, failures } = await readFileHandles(handles);
+    if (items.length > 0) {
+      await loadSelectedFileItems(items, { append: true });
+    }
+    if (failures.length > 0) {
+      modals.openFileError(failures);
     }
   }
 
@@ -296,10 +267,10 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
   }
 
   async function openFileDialog({ append = true } = {}) {
-    if (window.isSecureContext && typeof window.showOpenFilePicker === 'function') {
+    if (io.canPickOpenFiles()) {
       let handles = null;
       try {
-        handles = await window.showOpenFilePicker({
+        handles = await io.pickOpenFiles({
           multiple: true,
           types: [
             {
@@ -318,21 +289,7 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
       }
 
       if (handles) {
-        const items = [];
-        const failures = [];
-        for (const handle of handles) {
-          try {
-            const file = await handle.getFile();
-            items.push({
-              name: file.name,
-              size: file.size,
-              sourceFile: file,
-              fileHandle: handle,
-            });
-          } catch (err) {
-            failures.push({ fileName: handle?.name || 'unknown', size: null, error: err });
-          }
-        }
+        const { items, failures } = await readFileHandles(handles);
         if (items.length > 0) {
           await loadSelectedFileItems(items, { append });
         }
@@ -343,8 +300,7 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
       }
     }
     fileInputAppendMode = append;
-    fileInput.value = '';
-    fileInput.click();
+    io.requestFileInput();
   }
 
   async function loadSampleDicom() {
@@ -371,7 +327,7 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
   }
 
   async function saveFileEntry(entry, direct = false) {
-    if (saveInProgress || store.isBusy || !entry) return;
+    if (store.isBusy || !entry) return;
     if (!entry.doc) {
       try {
         await store.ensureEntryParsed(entry);
@@ -381,7 +337,7 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
       }
     }
     const { doc, name, fileHandle } = entry;
-    if (!doc || !store.files.includes(entry) || saveInProgress || store.isBusy || !confirmInvalidBeforeSave(doc)) return;
+    if (!doc || !store.files.includes(entry) || store.isBusy || !confirmInvalidBeforeSave(doc)) return;
     const baseName = stripDicomBaseName(name);
     const suggestedName = `${baseName}_edited.dcm`;
 
@@ -414,7 +370,7 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
       // Download fallback (no picker, SecurityError, or failed write): the browser may still cancel or
       // block the download, so keep the dirty baseline. Save As also detaches the original handle so the
       // next Save cannot silently overwrite the source file with these edits.
-      downloadBlobBytes(bytes, 'application/dicom', savedName);
+      io.downloadBytes(bytes, 'application/dicom', savedName);
       if (!directHandle) store.detachFileHandle(doc);
       showToast(t('toastDownloadStart', { name: savedName, bytes: bytes.length.toLocaleString() }), writeFailed ? 'info' : 'ok');
       showToast(t('toastDownloadUnconfirmed'), 'info');
@@ -430,13 +386,13 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
   }
 
   async function saveAllToFolder() {
-    if (!window.isSecureContext || typeof window.showDirectoryPicker !== 'function') return;
+    if (!io.canPickDirectory()) return;
     const files = store.files.slice();
     if (files.length === 0) return;
     if (!confirmInvalidBeforeBatchSave(files)) return;
 
     return runSave(async () => {
-      const dirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+      const dirHandle = await io.pickDirectory({ mode: 'readwrite' });
       const usedPaths = new Set();
       const overwriteState = { decision: null };
       const written = [];
@@ -452,7 +408,7 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
           for (const dirSeg of parts) {
             targetDir = await targetDir.getDirectoryHandle(dirSeg, { create: true });
           }
-          const finalFileName = await resolveTargetFileName(targetDir, relPath, baseFileName, usedPaths, overwriteState);
+          const finalFileName = await resolveTargetFileName(targetDir, relPath, baseFileName, usedPaths, overwriteState, confirm);
           const fh = await targetDir.getFileHandle(finalFileName, { create: true });
           await writeToFileHandle(fh, result.dataBytes);
           written.push(entry.name);
@@ -499,112 +455,57 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
 
       const zipBytes = buildZipArchive(zipEntries);
       const zipName = 'dicom_edited_batch.zip';
-      downloadBlobBytes(zipBytes, 'application/zip', zipName);
+      io.downloadBytes(zipBytes, 'application/zip', zipName);
       showToast(t('toastZipDone', { count: zipEntries.length, name: zipName }), 'ok');
       return { written, failures };
     });
   }
 
-  // Bind hidden <input type="file"> fallback
-  fileInput.addEventListener('change', async () => {
-    const files = Array.from(fileInput.files || []);
-    if (files.length === 0) return;
-    const items = files.map((f) => ({ name: f.name, size: f.size, sourceFile: f, fileHandle: null }));
-    await loadSelectedFileItems(items, { append: fileInputAppendMode });
-  });
-
-  // Bind window-level multi-file & folder Drag & Drop (never calls getAsFileSystemHandle)
-  let dragDepth = 0;
-  const isInternalFileDrag = (e) =>
-    Array.from(e.dataTransfer?.types || []).includes(INTERNAL_FILE_DRAG_MIME);
-
-  window.addEventListener('dragenter', (e) => {
-    if (isInternalFileDrag(e)) return;
-    e.preventDefault();
-    dragDepth++;
-    dragOverlay.classList.remove('hidden');
-  });
-
-  window.addEventListener('dragover', (e) => {
-    if (isInternalFileDrag(e)) return;
-    e.preventDefault();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
-  });
-
-  window.addEventListener('dragleave', (e) => {
-    if (isInternalFileDrag(e)) return;
-    e.preventDefault();
-    dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0) dragOverlay.classList.add('hidden');
-  });
-
-  window.addEventListener('drop', (e) => {
-    if (isInternalFileDrag(e)) return;
-    e.preventDefault();
-    dragDepth = 0;
-    dragOverlay.classList.add('hidden');
-
-    // Synchronously capture entries/files within the drop event turn.
-    // Never call getAsFileSystemHandle() to avoid Chromium RESULT_CODE_KILLED_BAD_MESSAGE.
-    const dtItems = Array.from(e.dataTransfer?.items || []);
-    const entries = dtItems
-      .map((it) => (typeof it.webkitGetAsEntry === 'function' ? it.webkitGetAsEntry() : null))
-      .filter(Boolean);
-    const fallbackFiles = Array.from(e.dataTransfer?.files || []);
-
-    (async () => {
-      let items = [];
-      if (entries.length > 0 && entries.some((en) => en.isDirectory)) {
-        for (const en of entries) {
-          const found = await readEntryRecursive(en, '');
-          items.push(...found);
-        }
-      } else if (fallbackFiles.length > 0) {
-        items = fallbackFiles.map((f) => ({ name: f.name, size: f.size, sourceFile: f, fileHandle: null }));
-      }
-
-      if (items.length === 0) {
-        showToast(t('toastNoDcmInDrop'), 'warn');
-        return;
-      }
-
-      // Always append dropped files to the current workspace so unsaved work is preserved
-      await loadSelectedFileItems(items, { append: true });
-    })();
-  });
-
-  // Bind PWA OS File Handler (launchQueue)
-  if ('launchQueue' in window && typeof window.launchQueue.setConsumer === 'function') {
-    window.launchQueue.setConsumer(async (launchParams) => {
-      if (!launchParams?.files?.length) return;
-      const items = [];
-      const failures = [];
-      for (const handle of launchParams.files) {
-        if (handle.kind !== 'file') continue;
-        try {
-          const file = await handle.getFile();
-          items.push({
-            name: file.name,
-            size: file.size,
-            sourceFile: file,
-            fileHandle: handle,
-          });
-        } catch (err) {
-          console.warn('Failed to read launched file handle:', err);
-          failures.push({ fileName: handle?.name || 'unknown', size: null, error: err });
-        }
-      }
-      if (items.length > 0) {
-        await loadSelectedFileItems(items, { append: true });
-      }
-      if (failures.length > 0) {
-        modals.openFileError(failures);
-      }
-    });
+  /**
+   * Prompt before closing a modified file, then remove it. Refused while the store is busy.
+   * @param {string} fileId
+   */
+  async function confirmAndCloseFile(fileId) {
+    if (store.isBusy) return false;
+    const entry = store.files.find((f) => f.id === fileId);
+    if (!entry) return false;
+    if (countDocChanges(entry.doc) && !confirm(t('confirmCloseFileDirty', { name: entry.name }))) {
+      return false;
+    }
+    const res = await store.removeFile(entry.id);
+    if (res?.fallbackErrors?.length > 0) modals.openFileError(res.fallbackErrors);
+    return true;
   }
 
+  /**
+   * Prompt once if any of the given files has unsaved edits, then remove them all.
+   * @param {string[]} fileIds
+   */
+  async function confirmAndCloseFiles(fileIds) {
+    if (store.isBusy) return false;
+    const ids = new Set(fileIds || []);
+    const entries = store.files.filter((f) => ids.has(f.id));
+    if (entries.length === 0) return false;
+    const dirtyCount = entries.filter((entry) => entry.doc && countDocChanges(entry.doc) > 0).length;
+    if (dirtyCount > 0 && !confirm(t('confirmCloseMultiDirty', { count: dirtyCount }))) {
+      return false;
+    }
+    const res = await store.removeFiles(entries.map((e) => e.id));
+    if (res?.fallbackErrors?.length > 0) modals.openFileError(res.fallbackErrors);
+    return true;
+  }
+
+  // <input type="file"> fallback, OS drag & drop (always appends so unsaved work survives) and
+  // PWA launchQueue all feed the same loader.
+  io.bindFileSources({
+    onInputFiles: (files) => loadSelectedFileItems(files.map((f) => fileToItem(f)), { append: fileInputAppendMode }),
+    onDropItems: (items) => loadSelectedFileItems(items, { append: true }),
+    onLaunchHandles: (handles) => loadFromHandles(handles.filter((h) => h.kind === 'file')),
+  });
+
   return {
-    isBusy: () => saveInProgress,
+    /** @deprecated use store.isBusy */
+    isBusy: () => store.isBusy,
     loadSelectedFileItems,
     openFileDialog,
     loadSampleDicom,
@@ -613,5 +514,7 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
     saveDocumentAs,
     saveAllToFolder,
     saveAllAsZip,
+    confirmAndCloseFile,
+    confirmAndCloseFiles,
   };
 }

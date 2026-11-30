@@ -259,7 +259,6 @@ const fileIo = createFileIoController({
   fileInput,
   dragOverlay,
   showToast,
-  onBusyChange: () => updateToolbarAndHeader(),
 });
 
 const fileListPanel = new FileListPanel(fileListPane, store, {
@@ -268,13 +267,15 @@ const fileListPanel = new FileListPanel(fileListPane, store, {
   onToast: showToast,
   onSwitchError: (err, entry) =>
     modals.openFileError([{ fileName: entry?.name, size: entry?.size, error: err }]),
-  onCloseErrors: (failures) => modals.openFileError(failures),
+  onCloseFile: (id) => fileIo.confirmAndCloseFile(id),
+  onCloseFiles: (ids) => fileIo.confirmAndCloseFiles(ids),
 });
 
 const fileTabs = new FileTabsBar(fileTabsBar, store, {
   onSwitchError: (err, entry) =>
     modals.openFileError([{ fileName: entry?.name, size: entry?.size, error: err }]),
-  onCloseErrors: (failures) => modals.openFileError(failures),
+  onCloseFile: (id) => fileIo.confirmAndCloseFile(id),
+  onCloseFiles: (ids) => fileIo.confirmAndCloseFiles(ids),
 });
 
 const inspector = new InspectorPanel(inspectorContainer, store, {
@@ -373,7 +374,7 @@ function updateToolbarAndHeader() {
   btnViewRaw.setAttribute('aria-pressed', String(inRaw));
   btnViewCompare.setAttribute('aria-pressed', String(inCompare));
 
-  const busy = fileIo.isBusy() || store.isBusy;
+  const busy = store.isBusy;
   btnUndo.disabled = inCompare || busy || !store.canUndo();
   btnRedo.disabled = inCompare || busy || !store.canRedo();
   btnEditMenu.disabled = !hasDoc || busy;
@@ -611,7 +612,7 @@ function openEditMenu() {
   const hasDoc = Boolean(store.doc);
   const fileCount = store.files.length;
   const inCompare = hasDoc && store.compareMode && fileCount >= 2;
-  const busy = fileIo.isBusy() || store.isBusy;
+  const busy = store.isBusy;
 
   openPopupMenu({
     triggerEl: btnEditMenu,
@@ -655,7 +656,7 @@ function openSaveMenu() {
   const inPixel = hasDoc && store.viewMode === 'pixel' && hasPixelData(store.doc);
   const inSr = hasDoc && store.viewMode === 'sr' && isSrDocument(store.doc);
   const inRaw = hasDoc && store.viewMode === 'raw';
-  const busy = fileIo.isBusy() || store.isBusy;
+  const busy = store.isBusy;
   const canDirectSave = hasDoc && Boolean(store.fileHandle);
   const canFolderSave = window.isSecureContext && typeof window.showDirectoryPicker === 'function';
 
@@ -768,7 +769,7 @@ function buildCommandPaletteItems() {
   const hasPixel = hasDoc && hasPixelData(store.doc);
   const isSr = hasDoc && isSrDocument(store.doc);
   const inCompare = hasDoc && store.viewMode === 'compare' && fileCount >= 2;
-  const busy = fileIo.isBusy() || store.isBusy;
+  const busy = store.isBusy;
   const items = [
     {
       id: 'open',
@@ -1021,7 +1022,7 @@ window.addEventListener('keydown', (e) => {
     fileIo.openFileDialog();
   } else if ((code === 'KeyS' || key === 's') && store.doc) {
     e.preventDefault();
-    if (store.compareMode || store.isBusy || fileIo.isBusy()) return;
+    if (store.compareMode || store.isBusy) return;
     const active = document.activeElement;
     if (active?.matches('.inline-edit-input') && treeBody.contains(active)) active.blur();
     if (e.shiftKey || !store.fileHandle) fileIo.saveDocumentAs();
@@ -1042,14 +1043,14 @@ window.addEventListener('keydown', (e) => {
   } else if ((code === 'KeyZ' || key === 'z') && store.doc && !store.compareMode) {
     const tag = document.activeElement?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || document.activeElement?.isContentEditable) return;
-    if (store.isBusy || fileIo.isBusy()) return;
+    if (store.isBusy) return;
     e.preventDefault();
     if (e.shiftKey) store.redo();
     else store.undo();
   } else if ((code === 'KeyY' || key === 'y') && store.doc && !store.compareMode) {
     const tag = document.activeElement?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || document.activeElement?.isContentEditable) return;
-    if (store.isBusy || fileIo.isBusy()) return;
+    if (store.isBusy) return;
     e.preventDefault();
     store.redo();
   }

@@ -6,9 +6,8 @@
 
 import { countDocChanges } from '../state/store.js';
 import { formatByteSize } from '../dicom/parser.js';
-import { copyTextToClipboard, confirmAndCloseFile, confirmAndCloseFiles } from '../utils/uiHelpers.js';
+import { copyTextToClipboard, INTERNAL_FILE_DRAG_MIME } from '../utils/uiHelpers.js';
 import { openPopupMenu, closePopupMenu } from './popupMenu.js';
-import { INTERNAL_FILE_DRAG_MIME } from './compareView.js';
 import { icons, escapeHtml } from './icons.js';
 import { t } from '../i18n.js';
 
@@ -21,6 +20,8 @@ export class FileListPanel {
    *   onSaveFile?: (entry: any) => void,
    *   onToast?: (msg: string, type?: string) => void,
    *   onSwitchError?: (err: Error, entry?: any) => void,
+   *   onCloseFile?: (fileId: string) => Promise<unknown>,
+   *   onCloseFiles?: (fileIds: string[]) => Promise<unknown>,
    * }} callbacks
    */
   constructor(container, store, callbacks) {
@@ -118,7 +119,7 @@ export class FileListPanel {
     const removeBtn = e.target.closest('[data-remove-file]');
     if (removeBtn) {
       e.stopPropagation();
-      await confirmAndCloseFile(this.store, removeBtn.dataset.removeFile, this.callbacks.onCloseErrors);
+      await this.callbacks.onCloseFile?.(removeBtn.dataset.removeFile);
       return;
     }
 
@@ -196,17 +197,17 @@ export class FileListPanel {
       { sep: true },
       {
         label: t('tabCtxClose'),
-        action: () => confirmAndCloseFile(this.store, fileId, this.callbacks.onCloseErrors),
+        action: () => this.callbacks.onCloseFile?.(fileId),
       },
       {
         label: t('tabCtxCloseOthers'),
         disabled: !hasOthers,
-        action: () => confirmAndCloseFiles(this.store, files.filter((f) => f.id !== fileId), this.callbacks.onCloseErrors),
+        action: () => this.callbacks.onCloseFiles?.(files.filter((f) => f.id !== fileId).map((f) => f.id)),
       },
       {
         label: t('fileCtxCloseBelow'),
         disabled: !hasBelow,
-        action: () => confirmAndCloseFiles(this.store, files.slice(idx + 1), this.callbacks.onCloseErrors),
+        action: () => this.callbacks.onCloseFiles?.(files.slice(idx + 1).map((f) => f.id)),
       }
     );
 

@@ -8,9 +8,8 @@
  */
 
 import { countDocChanges } from '../state/store.js';
-import { confirmAndCloseFile, confirmAndCloseFiles } from '../utils/uiHelpers.js';
+import { INTERNAL_FILE_DRAG_MIME } from '../utils/uiHelpers.js';
 import { openPopupMenu, closePopupMenu } from './popupMenu.js';
-import { INTERNAL_FILE_DRAG_MIME } from './compareView.js';
 import { icons, escapeHtml } from './icons.js';
 import { t } from '../i18n.js';
 
@@ -32,6 +31,8 @@ export class FileTabsBar {
    * @param {import('../state/store.js').AppStore} store
    * @param {{
    *   onSwitchError?: (err: Error, entry: any) => void,
+   *   onCloseFile?: (fileId: string) => Promise<unknown>,
+   *   onCloseFiles?: (fileIds: string[]) => Promise<unknown>,
    * }} callbacks
    */
   constructor(container, store, callbacks = {}) {
@@ -154,7 +155,7 @@ export class FileTabsBar {
       return;
     }
     if (this.store.activeFileId) {
-      await confirmAndCloseFile(this.store, this.store.activeFileId, this.callbacks.onCloseErrors);
+      await this.callbacks.onCloseFile?.(this.store.activeFileId);
     }
   }
 
@@ -209,7 +210,7 @@ export class FileTabsBar {
     const closeBtn = e.target.closest('[data-tab-close]');
     if (closeBtn) {
       e.stopPropagation();
-      await confirmAndCloseFile(this.store, closeBtn.dataset.tabClose, this.callbacks.onCloseErrors);
+      await this.callbacks.onCloseFile?.(closeBtn.dataset.tabClose);
       return;
     }
 
@@ -223,7 +224,7 @@ export class FileTabsBar {
     const tab = e.target.closest('.file-tab[data-file-id]');
     if (!tab) return;
     e.preventDefault();
-    await confirmAndCloseFile(this.store, tab.dataset.fileId, this.callbacks.onCloseErrors);
+    await this.callbacks.onCloseFile?.(tab.dataset.fileId);
   }
 
   _onDragStart(e) {
@@ -320,17 +321,17 @@ export class FileTabsBar {
           : []),
         {
           label: t('tabCtxClose'),
-          action: () => confirmAndCloseFile(this.store, fileId, this.callbacks.onCloseErrors),
+          action: () => this.callbacks.onCloseFile?.(fileId),
         },
         {
           label: t('tabCtxCloseOthers'),
           disabled: !hasOthers,
-          action: () => confirmAndCloseFiles(this.store, files.filter((f) => f.id !== fileId), this.callbacks.onCloseErrors),
+          action: () => this.callbacks.onCloseFiles?.(files.filter((f) => f.id !== fileId).map((f) => f.id)),
         },
         {
           label: t('tabCtxCloseRight'),
           disabled: !hasRight,
-          action: () => confirmAndCloseFiles(this.store, files.slice(idx + 1), this.callbacks.onCloseErrors),
+          action: () => this.callbacks.onCloseFiles?.(files.slice(idx + 1).map((f) => f.id)),
         },
       ],
     });

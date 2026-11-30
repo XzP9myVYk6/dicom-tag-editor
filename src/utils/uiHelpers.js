@@ -1,9 +1,9 @@
 /**
- * Shared browser UI utilities (clipboard, blob download, dirty-file close confirmations).
+ * Shared browser UI utilities (clipboard, blob download, DICOM file naming, internal drag MIME).
  */
 
-import { countDocChanges } from '../state/store.js';
-import { t } from '../i18n.js';
+/** dataTransfer type marking a drag of an already-open file (tab/list row), not an OS file drop. */
+export const INTERNAL_FILE_DRAG_MIME = 'application/x-dcm-file-id';
 
 /**
  * Copy plain text to the system clipboard with a textarea fallback for non-secure contexts.
@@ -37,13 +37,14 @@ export async function copyTextToClipboard(text) {
  * @param {Uint8Array | ArrayBuffer | string} data
  * @param {string} mimeType
  * @param {string} fileName
+ * @param {Document} [documentObj] document that hosts the temporary link (defaults to the global one)
  */
-export function downloadBlobBytes(data, mimeType, fileName) {
+export function downloadBlobBytes(data, mimeType, fileName, documentObj = globalThis.document) {
   const url = URL.createObjectURL(new Blob([data], { type: mimeType }));
-  const link = document.createElement('a');
+  const link = documentObj.createElement('a');
   link.href = url;
   link.download = fileName;
-  document.body.appendChild(link);
+  documentObj.body.appendChild(link);
   try {
     link.click();
   } finally {
@@ -60,40 +61,4 @@ export function downloadBlobBytes(data, mimeType, fileName) {
 export function stripDicomBaseName(fileName) {
   const base = String(fileName || 'dicom').split(/[\\/]/).at(-1) || 'dicom';
   return base.replace(/\.(dcm|dicom)(\.gz)?$/i, '').replace(/\.gz$/i, '') || 'dicom';
-}
-
-/**
- * Prompt before closing a single modified file entry, then remove it from the store.
- * @param {import('../state/store.js').AppStore} store
- * @param {string} fileId
- * @param {(failures: Array<any>) => void} [onFallbackErrors]
- */
-export async function confirmAndCloseFile(store, fileId, onFallbackErrors = null) {
-  const entry = store.files.find((f) => f.id === fileId);
-  if (!entry) return;
-  if (countDocChanges(entry.doc) && !window.confirm(t('confirmCloseFileDirty', { name: entry.name }))) {
-    return;
-  }
-  const res = await store.removeFile(entry.id);
-  if (res?.fallbackErrors?.length > 0) {
-    onFallbackErrors?.(res.fallbackErrors);
-  }
-}
-
-/**
- * Prompt before closing multiple entries if any contain unsaved edits, then remove them.
- * @param {import('../state/store.js').AppStore} store
- * @param {Array<any>} entries
- * @param {(failures: Array<any>) => void} [onFallbackErrors]
- */
-export async function confirmAndCloseFiles(store, entries, onFallbackErrors = null) {
-  if (!entries || entries.length === 0) return;
-  const dirtyCount = entries.filter((entry) => entry.doc && countDocChanges(entry.doc) > 0).length;
-  if (dirtyCount > 0 && !window.confirm(t('confirmCloseMultiDirty', { count: dirtyCount }))) {
-    return;
-  }
-  const res = await store.removeFiles(entries.map((e) => e.id));
-  if (res?.fallbackErrors?.length > 0) {
-    onFallbackErrors?.(res.fallbackErrors);
-  }
 }

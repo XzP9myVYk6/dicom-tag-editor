@@ -21,6 +21,7 @@ const PRECACHE_URLS = [
   './src/i18n.js',
   './src/state/store.js',
   './src/io/fileIo.js',
+  './src/io/platformIo.js',
   './src/utils/uiHelpers.js',
   './src/utils/zipWriter.js',
   './src/dicom/calendar.js',

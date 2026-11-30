@@ -11,8 +11,10 @@
 import { getVrSpec } from '../dicom/vrSpec.js';
 import { icons, escapeHtml } from './icons.js';
 import { t } from '../i18n.js';
+import { INTERNAL_FILE_DRAG_MIME } from '../utils/uiHelpers.js';
 
-export const INTERNAL_FILE_DRAG_MIME = 'application/x-dcm-file-id';
+// Re-exported for existing importers; the constant lives in uiHelpers.js so io/ never imports ui/.
+export { INTERNAL_FILE_DRAG_MIME };
 
 function flattenDoc(doc) {
   const map = new Map();
