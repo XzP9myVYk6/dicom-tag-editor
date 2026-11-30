@@ -9,15 +9,16 @@
  *  6. Multi-value list editor, DA/TM/UI helpers, UTF-8 charset guard, VR Standard Spec card, and Raw Hex dump
  */
 
-import { getVrSpec, validateVrValue, NUMERIC_VRS } from '../dicom/vrSpec.js';
+import { getVrSpec, validateVrValue } from '../dicom/vrSpec.js';
 import { lookupUidName } from '../dicom/dictionary.js';
 import { hasNonAscii, isUtf8Charset, usesSpecificCharacterSet } from '../dicom/charset.js';
 import { computeVm, formatByteSize } from '../dicom/parser.js';
-import { encodeBinaryNumeric } from '../dicom/writer.js';
+import { encodeNodePreviewBytes } from '../dicom/writer.js';
 import { generateDicomUid } from '../dicom/uid.js';
 import { getPhiTagInfo } from '../dicom/phiSpec.js';
 import { getReadOnlyTagMessage } from '../state/store.js';
 import { copyTextToClipboard } from '../utils/uiHelpers.js';
+import { formatHexSlice } from './rawView.js';
 import { icons, escapeHtml } from './icons.js';
 import { t, getLocalizedVrText } from '../i18n.js';
 
@@ -31,28 +32,13 @@ const TAG_QUICK_PRESETS = {
   '00400252': ['IN PROGRESS', 'DISCONTINUED', 'COMPLETED'],
 };
 
-function buildHexDump(bytes, maxBytes = 256) {
+const INSPECTOR_HEX_MAX_BYTES = 256;
+
+/** 16-byte-row hex dump (4-digit offsets) of at most 256 bytes, built on the Raw view's formatter. */
+function buildHexDump(bytes, maxBytes = INSPECTOR_HEX_MAX_BYTES) {
   if (!bytes || bytes.length === 0) return '(0 bytes)';
-  const len = Math.min(bytes.length, maxBytes);
-  const lines = [];
-  for (let i = 0; i < len; i += 16) {
-    const addr = i.toString(16).toUpperCase().padStart(4, '0');
-    const hexCols = [];
-    let ascii = '';
-    for (let j = 0; j < 16; j++) {
-      if (i + j < len) {
-        const b = bytes[i + j];
-        hexCols.push(b.toString(16).toUpperCase().padStart(2, '0'));
-        ascii += b >= 32 && b <= 126 ? String.fromCharCode(b) : '.';
-      } else {
-        hexCols.push('  ');
-        ascii += ' ';
-      }
-    }
-    const left = hexCols.slice(0, 8).join(' ');
-    const right = hexCols.slice(8).join(' ');
-    lines.push(`${addr}  ${left}  ${right}  |${ascii}|`);
-  }
+  // Offsets inside a <=256-byte preview fit in 4 hex digits; drop formatHexSlice's leading zeros.
+  const lines = formatHexSlice(bytes, 0, Math.min(bytes.length, maxBytes), 16).lines.map((l) => l.text.slice(4));
   if (bytes.length > maxBytes) {
     lines.push(`... (+${formatByteSize(bytes.length - maxBytes)} more)`);
   }
@@ -249,7 +235,7 @@ export class InspectorPanel {
 
   _renderTopActionsHtml(node, info) {
     const isDeleted = node.status === 'deleted';
-    const canDelete = !info.ancestorDeleted && !getReadOnlyTagMessage(node.tag);
+    const canDelete = !info.ancestorDeleted && !getReadOnlyTagMessage(node.tag, this.store.doc);
     const canRevert = canDelete && (node.status === 'modified' || node.status === 'added');
     return `
       ${canRevert ? `
@@ -343,7 +329,7 @@ export class InspectorPanel {
               ${this._showRawHex ? icons.chevronDown(14) : icons.chevronRight(14)}
               <span class="insp-section-title">${escapeHtml(t('inspRawHexTitle'))}</span>
             </span>
-            <span class="insp-acc-meta mono" id="insp-rawhex-len">${this._getEncodedPreviewBytes(node).length} B</span>
+            <span class="insp-acc-meta mono" id="insp-rawhex-len">${escapeHtml(this._renderRawHexLenText(this._getEncodedPreview(node)))}</span>
           </button>
           ${this._showRawHex ? `<div class="insp-acc-body" id="insp-rawhex-body">${this._renderRawHexBody(node)}</div>` : ''}
         </div>
@@ -379,29 +365,44 @@ export class InspectorPanel {
     `;
   }
 
+  /**
+   * Value Field bytes exactly as the writer would save them: SpecificCharacterSet text encoding,
+   * byte order, and even-length padding. File Meta is always ASCII Explicit VR Little Endian.
+   * @returns {{ bytes: Uint8Array, error: string|null, unencodable?: boolean, padded?: boolean }}
+   */
+  _getEncodedPreview(node) {
+    const charset = node.isMeta ? '' : this.store.getSpecificCharacterSet();
+    const littleEndian = node.isMeta || this.store.doc?.littleEndian !== false;
+    return encodeNodePreviewBytes(node, charset, littleEndian);
+  }
+
   _getEncodedPreviewBytes(node) {
-    if (node.status === 'unchanged' && node.rawBytes instanceof Uint8Array) {
-      return node.rawBytes;
-    }
-    if (NUMERIC_VRS.has(node.vr) || node.vr === 'AT') {
-      return encodeBinaryNumeric(node.value, node.vr, this.store.doc?.littleEndian !== false, node.tag);
-    }
-    return new TextEncoder().encode(node.value || '');
+    return this._getEncodedPreview(node).bytes;
+  }
+
+  _renderRawHexLenText(preview) {
+    return preview.unencodable
+      ? `${preview.bytes.length} B · ${t('inspRawHexUnencodableShort')}`
+      : `${preview.bytes.length} B`;
   }
 
   _renderRawHexBody(node) {
-    if (node.status === 'unchanged' && node.rawBytes && node.rawBytes.length > 0) {
-      return `<pre class="hex-dump">${escapeHtml(buildHexDump(node.rawBytes, 256))}</pre>`;
-    }
-    const encoded = this._getEncodedPreviewBytes(node);
+    const preview = this._getEncodedPreview(node);
+    const unencodableWarn = preview.unencodable ? `
+      <div class="val-feedback val-warn" style="margin-bottom:6px">
+        ${icons.alertCircle(14)}
+        <div>${escapeHtml(t('inspRawHexUnencodable', { msg: preview.error || '' }))}</div>
+      </div>
+    ` : '';
     return `
-      <pre class="hex-dump">${escapeHtml(buildHexDump(encoded, 256))}</pre>
-      <p class="muted small" style="margin:6px 0 0">${escapeHtml(t('inspRawHexNewNote'))}</p>
+      ${unencodableWarn}
+      <pre class="hex-dump">${escapeHtml(buildHexDump(preview.bytes))}</pre>
+      ${node.status === 'unchanged' ? '' : `<p class="muted small" style="margin:6px 0 0">${escapeHtml(t('inspRawHexNewNote'))}</p>`}
     `;
   }
 
   _renderEditorModeToggle(node, spec) {
-    if (node.isBinary || node.isSequence || getReadOnlyTagMessage(node.tag)) return '';
+    if (node.isBinary || node.isSequence || getReadOnlyTagMessage(node.tag, this.store.doc)) return '';
     if (node.vr === 'PN') {
       return `
         <button class="btn-link small" data-action="toggle-pn-mode">
@@ -463,7 +464,7 @@ export class InspectorPanel {
   }
 
   _renderValueEditor(node, spec, isDeleted) {
-    const readOnlyMessage = getReadOnlyTagMessage(node.tag);
+    const readOnlyMessage = getReadOnlyTagMessage(node.tag, this.store.doc);
     if (readOnlyMessage) {
       return `
         <input class="input insp-input mono" value="${escapeHtml(node.value)}" readonly aria-label="${escapeHtml(node.name)}" />
@@ -567,15 +568,18 @@ export class InspectorPanel {
   _renderLiveMetricsHtml(node, spec, needsUtf8Warn) {
     if (node.isBinary || node.isSequence) return '';
     const val = node.value || '';
-    const byteLen = this._getEncodedPreviewBytes(node).length;
+    const preview = this._getEncodedPreview(node);
+    // byteLen is the saved Value Length (padding included); valueLen excludes the pad byte.
+    const byteLen = preview.bytes.length;
+    const valueLen = byteLen - (preview.padded ? 1 : 0);
     const charLen = val.length;
     const vm = computeVm(node);
     const v = node.validation || validateVrValue(node.vr, val, node.tag);
-    const needsPadNote = spec.padding !== 'none' && (byteLen & 1) === 1;
+    const needsPadNote = Boolean(preview.padded);
 
     const limitInfo = spec.maxLength
-      ? `${spec.lengthUnit === 'chars' ? charLen : byteLen} / ${spec.maxLength} ${spec.lengthUnit}`
-      : `${byteLen} bytes`;
+      ? `${spec.lengthUnit === 'chars' ? charLen : valueLen} / ${spec.maxLength} ${spec.lengthUnit}`
+      : `${valueLen} bytes`;
 
     // Resolve human-readable name for known UIDs
     const uidName = node.vr === 'UI' ? lookupUidName(val) : null;
@@ -623,7 +627,7 @@ export class InspectorPanel {
       ${uidNameHtml}
       <div class="insp-metrics-bar">
         <span>${escapeHtml(t('inspMetricLen'))} <strong>${escapeHtml(limitInfo)}</strong></span>
-        <span>${escapeHtml(t('inspMetricBytes'))} <strong>${byteLen} B</strong>${needsPadNote ? escapeHtml(t('inspMetricPadNote')) : ''}</span>
+        <span>${escapeHtml(t('inspMetricBytes'))} <strong>${byteLen} B</strong>${needsPadNote ? escapeHtml(t('inspMetricPadNote')) : ''}${preview.unencodable ? ` <span class="text-danger">${escapeHtml(t('inspRawHexUnencodableShort'))}</span>` : ''}</span>
         <span>VM: <strong>${vm}</strong></span>
       </div>
       ${statusBox}
@@ -692,7 +696,7 @@ export class InspectorPanel {
     }
     const rawLenEl = this.container.querySelector('#insp-rawhex-len');
     if (rawLenEl) {
-      rawLenEl.textContent = `${this._getEncodedPreviewBytes(node).length} B`;
+      rawLenEl.textContent = this._renderRawHexLenText(this._getEncodedPreview(node));
     }
     if (this._showRawHex) {
       const rawBodyEl = this.container.querySelector('#insp-rawhex-body');

@@ -8,12 +8,12 @@ import { decodePixelFrame, extractPixelMeta, renderFrameToCanvas } from '../src/
 import { runDicomQaCheck } from '../src/dicom/qaChecker.js';
 import { generateSampleDicomBuffer } from '../src/dicom/sampleGenerator.js';
 import { extractSrDocument, formatSrMarkdown, isSrDocument } from '../src/dicom/srParser.js';
-import { writeDicomDocument, encodeBinaryNumeric } from '../src/dicom/writer.js';
+import { writeDicomDocument, writeDicomDocumentWithLayout, encodeBinaryNumeric } from '../src/dicom/writer.js';
 import { validateVrValue } from '../src/dicom/vrSpec.js';
 import { formatDicomJson } from '../src/dicom/dcmdump.js';
 import { DICOM_DICTIONARY, lookupTag, lookupUidName, searchDictionary } from '../src/dicom/dictionary.js';
 import { buildCompareRows } from '../src/ui/compareView.js';
-import { formatHexSlice, formatHexRuler, findSerializedLandmarks } from '../src/ui/rawView.js';
+import { formatHexSlice, formatHexRuler } from '../src/ui/rawView.js';
 import { formatTabLabel } from '../src/ui/fileTabs.js';
 import { PixelPanel } from '../src/ui/pixelPanel.js';
 import { buildUniqueRelativePath } from '../src/io/fileIo.js';
@@ -899,8 +899,9 @@ test('AppStore viewMode switches Tree/Raw/Compare cleanly and RawView locates se
   assert.equal(store.compareMode, false);
 
   // Serialized Hex landmarks & formatting on sample Part 10 DICOM
-  const serialized = await writeDicomDocument(a);
-  const landmarks = findSerializedLandmarks(serialized, a);
+  const { bytes: serialized, landmarks } = await writeDicomDocumentWithLayout(a);
+  assert.deepEqual(serialized, await writeDicomDocument(a));
+  assert.equal(landmarks.deflated, false);
   assert.equal(landmarks.preambleOffset, 0);
   assert.equal(landmarks.dicmOffset, 128);
   assert.ok(landmarks.mainOffset > 144);

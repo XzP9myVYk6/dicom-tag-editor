@@ -5,9 +5,8 @@
  */
 
 import { formatDcmDump, formatDicomJson } from '../dicom/dcmdump.js';
-import { writeDicomDocument } from '../dicom/writer.js';
+import { writeDicomDocumentWithLayout } from '../dicom/writer.js';
 import { formatByteSize } from '../dicom/parser.js';
-import { VR_32BIT_LENGTH } from '../dicom/vrSpec.js';
 import { copyTextToClipboard, downloadBlobBytes, stripDicomBaseName } from '../utils/uiHelpers.js';
 import { icons, escapeHtml } from './icons.js';
 import { t } from '../i18n.js';
@@ -109,131 +108,6 @@ export function formatHexSlice(bytes, startOffset = 0, length = HEX_PAGE_SIZE, b
     startOffset: alignedStart,
     endOffset,
   };
-}
-
-function skipUndefinedSequence(bytes, view, startPos, explicit, littleEndian) {
-  let pos = startPos;
-  while (pos + 8 <= bytes.length) {
-    const g = view.getUint16(pos, littleEndian);
-    const e = view.getUint16(pos + 2, littleEndian);
-    const len = view.getUint32(pos + 4, littleEndian);
-    pos += 8;
-
-    if (g === 0xfffe && e === 0xe0dd && len === 0) {
-      return pos;
-    }
-    if (g !== 0xfffe || e !== 0xe000) {
-      return bytes.length;
-    }
-    if (len !== 0xffffffff) {
-      pos += len;
-      continue;
-    }
-    // Undefined-length item: walk elements until (FFFE,E00D)
-    while (pos + 8 <= bytes.length) {
-      const ig = view.getUint16(pos, littleEndian);
-      const ie = view.getUint16(pos + 2, littleEndian);
-      if (ig === 0xfffe && ie === 0xe00d && view.getUint32(pos + 4, littleEndian) === 0) {
-        pos += 8;
-        break;
-      }
-      if (ig === 0xfffe) return bytes.length;
-      const step = readElementSpan(bytes, view, pos, explicit, littleEndian);
-      if (!step || step.nextPos <= pos) return bytes.length;
-      pos = step.nextPos;
-    }
-  }
-  return bytes.length;
-}
-
-function readElementSpan(bytes, view, pos, explicit, littleEndian) {
-  if (pos + 8 > bytes.length) return null;
-  let hdrLen = 8;
-  let len = 0;
-  let vr = '';
-  let isUnSq = false;
-
-  if (explicit) {
-    vr = String.fromCharCode(bytes[pos + 4], bytes[pos + 5]);
-    if (VR_32BIT_LENGTH.has(vr)) {
-      if (pos + 12 > bytes.length) return null;
-      hdrLen = 12;
-      len = view.getUint32(pos + 8, littleEndian);
-      isUnSq = vr === 'UN' && len === 0xffffffff;
-    } else {
-      hdrLen = 8;
-      len = view.getUint16(pos + 6, littleEndian);
-    }
-  } else {
-    hdrLen = 8;
-    len = view.getUint32(pos + 4, littleEndian);
-  }
-
-  if (len !== 0xffffffff) {
-    return { nextPos: pos + hdrLen + len };
-  }
-  const itemExplicit = explicit && !isUnSq;
-  const itemLittleEndian = isUnSq || littleEndian;
-  return { nextPos: skipUndefinedSequence(bytes, view, pos + hdrLen, itemExplicit, itemLittleEndian) };
-}
-
-/**
- * Locate structural byte offsets (Preamble, DICM, Main Dataset, PixelData) in a serialized DICOM buffer.
- * @param {Uint8Array} bytes
- * @param {any} doc
- */
-export function findSerializedLandmarks(bytes, doc) {
-  const landmarks = {
-    preambleOffset: null,
-    dicmOffset: null,
-    mainOffset: 0,
-    pixelOffset: null,
-  };
-  if (!bytes || bytes.length === 0) return landmarks;
-
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const hasDicm =
-    bytes.length >= 132 &&
-    bytes[128] === 0x44 &&
-    bytes[129] === 0x49 &&
-    bytes[130] === 0x43 &&
-    bytes[131] === 0x4d;
-
-  if (hasDicm) {
-    landmarks.preambleOffset = 0;
-    landmarks.dicmOffset = 128;
-    if (
-      bytes.length >= 144 &&
-      view.getUint16(132, true) === 0x0002 &&
-      view.getUint16(134, true) === 0x0000
-    ) {
-      const metaLen = view.getUint32(140, true);
-      landmarks.mainOffset = Math.min(bytes.length, 144 + metaLen);
-    } else {
-      landmarks.mainOffset = 132;
-    }
-  }
-
-  if (doc?.wasDeflated) return landmarks;
-
-  const explicit = doc?.explicit !== false;
-  const littleEndian = doc?.littleEndian !== false;
-  let pos = landmarks.mainOffset;
-
-  while (pos + 8 <= bytes.length) {
-    const g = view.getUint16(pos, littleEndian);
-    const e = view.getUint16(pos + 2, littleEndian);
-    if (g === 0x7fe0 && e === 0x0010) {
-      landmarks.pixelOffset = pos;
-      break;
-    }
-    if (g === 0xfffe) break;
-    const step = readElementSpan(bytes, view, pos, explicit, littleEndian);
-    if (!step || step.nextPos <= pos) break;
-    pos = step.nextPos;
-  }
-
-  return landmarks;
 }
 
 export class RawView {
@@ -703,8 +577,8 @@ export class RawView {
       return this._hexCache;
     }
 
-    const bytes = await writeDicomDocument(doc);
-    const landmarks = findSerializedLandmarks(bytes, doc);
+    // Landmarks come from the writer's own serialization pass, so they never drift from the bytes.
+    const { bytes, landmarks } = await writeDicomDocumentWithLayout(doc);
     this._hexCache = { doc, rev, needsResave, bytes, landmarks };
     return this._hexCache;
   }

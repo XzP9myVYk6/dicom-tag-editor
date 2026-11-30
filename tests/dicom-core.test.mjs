@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { deflateRawSync, gzipSync } from 'node:zlib';
+import { deflateRawSync, gzipSync, inflateRawSync } from 'node:zlib';
 import { decodeDicomText, encodeDicomString } from '../src/dicom/charset.js';
 import { formatDicomJson } from '../src/dicom/dcmdump.js';
 import { decodeJpegLossless } from '../src/dicom/jpegLossless.js';
@@ -12,7 +12,7 @@ import { generateSampleDicomBuffer } from '../src/dicom/sampleGenerator.js';
 import { extractSrDocument, formatSrMarkdown } from '../src/dicom/srParser.js';
 import { isWellKnownDicomUid } from '../src/dicom/uid.js';
 import { validateVrValue, VR_32BIT_LENGTH } from '../src/dicom/vrSpec.js';
-import { encodeBinaryNumeric, writeDicomDocument } from '../src/dicom/writer.js';
+import { encodeBinaryNumeric, encodeNodePreviewBytes, writeDicomDocument, writeDicomDocumentWithLayout } from '../src/dicom/writer.js';
 import { PixelPanel } from '../src/ui/pixelPanel.js';
 import { buildZipArchive } from '../src/utils/zipWriter.js';
 
@@ -828,4 +828,91 @@ test('defined-length items tolerate a final zero-length item delimiter with a wa
     await assert.rejects(parse(sequence(item(bad))), { code: 'UNEXPECTED_ITEM' });
   }
   await assert.rejects(parse(sequence(item(join(child, Buffer.alloc(4))))), { code: 'TRUNCATED_HEADER' });
+});
+
+test('writeDicomDocumentWithLayout reports Part 10, future VR, DICOMDIR, and deflated landmarks in one pass', async () => {
+  const pixel = element('7FE00010', 'OW', hex('01 02 03 04'));
+  const landmarkCase = async (input, dataset) => {
+    const doc = await parse(input);
+    const { bytes, landmarks } = await writeDicomDocumentWithLayout(doc);
+    assert.deepEqual(Buffer.from(bytes), input);
+    assert.deepEqual(bytes, await writeDicomDocument(doc));
+    assert.equal(landmarks.preambleOffset, 0);
+    assert.equal(landmarks.dicmOffset, 128);
+    assert.equal(landmarks.mainOffset, input.length - dataset.length);
+    return { doc, bytes, landmarks };
+  };
+  const pixelAt = (bytes, offset) => assert.deepEqual(Buffer.from(bytes.subarray(offset, offset + 4)), hex('e0 7f 10 00'));
+
+  const plain = join(element('00100010', 'PN', 'NAME'), element('00280010', 'US', numberBytes(1)), pixel);
+  let result = await landmarkCase(part10(plain), plain);
+  assert.equal(result.landmarks.deflated, false);
+  assert.equal(result.landmarks.pixelOffset, result.landmarks.mainOffset + plain.length - pixel.length);
+  pixelAt(result.bytes, result.landmarks.pixelOffset);
+
+  // A future VR with a 12-byte header whose bytes would misalign an 8-byte-header reader.
+  const future = join(element('00100010', 'PN', 'NAME'),
+    element('00191001', 'ZZ', hex('fe ff dd e0 e0 7f 10 00'), { longVr: true }), pixel);
+  result = await landmarkCase(part10(future), future);
+  assert.equal(result.doc.datasetNodes.find((n) => n.tag === '00191001').encodedVr, 'ZZ');
+  assert.equal(result.landmarks.pixelOffset, result.landmarks.mainOffset + future.length - pixel.length);
+  pixelAt(result.bytes, result.landmarks.pixelOffset);
+
+  // Offsets stay exact after a size-changing edit ahead of Pixel Data.
+  Object.assign(find(result.doc.datasetNodes, '00100010'), { value: 'MUCH^LONGER^NAME', status: 'modified' });
+  const edited = await writeDicomDocumentWithLayout(result.doc);
+  assert.equal(edited.landmarks.pixelOffset, result.landmarks.pixelOffset + 'MUCH^LONGER^NAME'.length - 'NAME'.length);
+  pixelAt(edited.bytes, edited.landmarks.pixelOffset);
+
+  const directory = join(
+    element('00041200', 'UL', ul(0)), element('00041202', 'UL', ul(0)),
+    element('00041220', 'SQ', item(join(element('00041400', 'UL', ul(0)), element('00041420', 'UL', ul(0)),
+      element('00041430', 'CS', 'PATIENT'))))
+  );
+  result = await landmarkCase(part10(directory, { sopClass: DIR }), directory);
+  assert.equal(result.landmarks.pixelOffset, null);
+
+  const deflatedInput = part10(deflateRawSync(plain), { syntax: DEFLATED });
+  const deflatedDoc = await parse(deflatedInput);
+  const deflated = await writeDicomDocumentWithLayout(deflatedDoc);
+  assert.equal(deflated.landmarks.deflated, true);
+  assert.equal(deflated.landmarks.pixelOffset, null);
+  assert.equal(deflated.landmarks.mainOffset, 144 + deflatedInput.readUInt32LE(140));
+  assert.deepEqual(inflateRawSync(deflated.bytes.subarray(deflated.landmarks.mainOffset)), plain);
+});
+
+test('encodeNodePreviewBytes matches saved charset bytes and padding, and never throws on unencodable text', async () => {
+  const text = (value, vr = 'PN', tag = '00100010') => ({ tag, group: parseInt(tag.slice(0, 4), 16),
+    element: parseInt(tag.slice(4), 16), vr, value, status: 'modified' });
+  const bytesOf = (preview) => Buffer.from(preview.bytes);
+
+  let preview = encodeNodePreviewBytes(text('Zoë'), 'ISO_IR 100');
+  assert.deepEqual(bytesOf(preview), hex('5a 6f eb 20'));
+  assert.equal(preview.error, null);
+  assert.equal(preview.padded, true);
+  assert.deepEqual(bytesOf(encodeNodePreviewBytes(text('Zoë'), 'ISO_IR 192')), hex('5a 6f c3 ab'));
+  assert.deepEqual(bytesOf(encodeNodePreviewBytes(text('ABC', 'LO', '00081030'), '')), hex('41 42 43 20'));
+  assert.deepEqual(bytesOf(encodeNodePreviewBytes(text('1.2.3', 'UI', '00080018'), '')), hex('31 2e 32 2e 33 00'));
+  assert.equal(encodeNodePreviewBytes(text('AB', 'LO', '00081030'), '').padded, false);
+
+  assert.deepEqual(bytesOf(encodeNodePreviewBytes(text('1\\513', 'US', '00280010'), '')), hex('01 00 01 02'));
+  assert.deepEqual(bytesOf(encodeNodePreviewBytes(text('1\\513', 'US', '00280010'), '', false)), hex('00 01 02 01'));
+  assert.deepEqual(bytesOf(encodeNodePreviewBytes(text('-2', 'SL', '00189219'), '')), hex('fe ff ff ff'));
+  assert.deepEqual(bytesOf(encodeNodePreviewBytes(text('abc', 'US', '00280010'), '')), Buffer.alloc(0));
+
+  preview = encodeNodePreviewBytes(text('홍길동'), 'ISO_IR 100');
+  assert.equal(preview.unencodable, true);
+  assert.match(preview.error, /Cannot encode/);
+  assert.deepEqual(bytesOf(preview), join(Buffer.from('홍길동', 'utf8'), hex('20')));
+
+  // The preview equals the Value Field the writer actually saves.
+  const input = part10(join(element('00080005', 'CS', 'ISO_IR 100'), element('00100010', 'PN', 'A')));
+  const doc = await parse(input);
+  const name = find(doc.datasetNodes, '00100010');
+  Object.assign(name, { value: 'Zoë', status: 'modified' });
+  preview = encodeNodePreviewBytes(name, 'ISO_IR 100');
+  const saved = Buffer.from(await writeDicomDocument(doc));
+  assert.deepEqual(saved.subarray(saved.length - preview.bytes.length), bytesOf(preview));
+  assert.equal(saved.readUInt16LE(saved.length - preview.bytes.length - 2), preview.bytes.length);
+  assert.deepEqual(bytesOf(encodeNodePreviewBytes(find(doc.datasetNodes, '00080005'), 'ISO_IR 100')), Buffer.from('ISO_IR 100'));
 });

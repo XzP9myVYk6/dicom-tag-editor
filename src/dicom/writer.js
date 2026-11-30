@@ -224,18 +224,28 @@ function serializeNode(node, explicit, littleEndian, charset, directory) {
     return concatUint8Arrays([hdr, node.rawBytes]);
   }
 
+  const { body, retainsEncodedVr } = encodeNodeValueBody(node, charset, littleEndian);
+  const hdr = buildElementHeader(node.group, node.element, node.vr, body.length, explicit, littleEndian,
+    retainsEncodedVr ? node.encodedVr : undefined);
+  return concatUint8Arrays([hdr, body]);
+}
+
+/**
+ * Encode the Value Field of a non-sequence, defined-length element exactly as it is written to disk
+ * (retained raw bytes, binary numeric encoding, SpecificCharacterSet text, and even-length padding).
+ * `retainsEncodedVr` says whether the original (possibly unrecognized) VR bytes stay in the header;
+ * `padded` says whether a trailing pad byte was appended to reach an even length.
+ */
+function encodeNodeValueBody(node, charset, littleEndian) {
   // 3) Unchanged node with rawBytes — preserve verbatim!
   if (node.status === 'unchanged' && node.rawBytes instanceof Uint8Array &&
       (node.rawCharset === undefined || node.rawCharset === charset)) {
-    let body = node.rawBytes;
-    if (body.length % 2) {
-      // Odd-length values from non-conformant files get the standard pad byte, as before; padding a
-      // fixed-width numeric/word value would invent a component, so that is refused instead.
-      if (binaryValueUnitSize(node.vr) !== 1) throw new Error(`Invalid Value Length for ${node.vr} at ${node.formattedTag}.`);
-      body = padEven(body, NULL_PAD_VRS.has(node.vr) ? 0x00 : 0x20);
-    }
-    const hdr = buildElementHeader(node.group, node.element, node.vr, body.length, explicit, littleEndian, node.encodedVr);
-    return concatUint8Arrays([hdr, body]);
+    const body = node.rawBytes;
+    if (body.length % 2 === 0) return { body, retainsEncodedVr: true };
+    // Odd-length values from non-conformant files get the standard pad byte, as before; padding a
+    // fixed-width numeric/word value would invent a component, so that is refused instead.
+    if (binaryValueUnitSize(node.vr) !== 1) throw new Error(`Invalid Value Length for ${node.vr} at ${node.formattedTag}.`);
+    return { body: padEven(body, NULL_PAD_VRS.has(node.vr) ? 0x00 : 0x20), retainsEncodedVr: true, padded: true };
   }
 
   // 4) Binary node (OB/OW/UN/etc.)
@@ -244,8 +254,7 @@ function serializeNode(node, explicit, littleEndian, charset, directory) {
     const unit = binaryValueUnitSize(node.vr);
     if (raw.length % unit) throw new Error(`Invalid Value Length for ${node.vr} at ${node.formattedTag}.`);
     const body = unit === 1 ? padEven(raw, 0x00) : raw;
-    const hdr = buildElementHeader(node.group, node.element, node.vr, body.length, explicit, littleEndian, node.encodedVr);
-    return concatUint8Arrays([hdr, body]);
+    return { body, retainsEncodedVr: true, padded: body !== raw };
   }
 
   // 5) Numeric or AT node
@@ -254,9 +263,7 @@ function serializeNode(node, explicit, littleEndian, charset, directory) {
     // The active-node preflight validates edits. A numeric node without retained bytes must also
     // pass validation before it can be reconstructed from its string value.
     if (node.status === 'unchanged') validateNumericValue(node, tag);
-    const body = encodeValidatedBinaryNumeric(node.value, node.vr, littleEndian, tag, node.floatEncoding ?? node);
-    const hdr = buildElementHeader(node.group, node.element, node.vr, body.length, explicit, littleEndian);
-    return concatUint8Arrays([hdr, body]);
+    return { body: encodeValidatedBinaryNumeric(node.value, node.vr, littleEndian, tag, node.floatEncoding ?? node) };
   }
 
   // 6) String node
@@ -264,10 +271,44 @@ function serializeNode(node, explicit, littleEndian, charset, directory) {
     throw new Error(`Cannot transcode ${node.formattedTag}: text could not be decoded with its original SpecificCharacterSet.`);
   }
   const rawStrBytes = encodeDicomString(node.value, node.vr, charset, node.tag || tagHex(node.group, node.element));
-  const padByte = NULL_PAD_VRS.has(node.vr) ? 0x00 : 0x20;
-  const body = padEven(rawStrBytes, padByte);
-  const hdr = buildElementHeader(node.group, node.element, node.vr, body.length, explicit, littleEndian);
-  return concatUint8Arrays([hdr, body]);
+  const body = padEven(rawStrBytes, NULL_PAD_VRS.has(node.vr) ? 0x00 : 0x20);
+  return { body, padded: body !== rawStrBytes };
+}
+
+/**
+ * Inspector byte preview of one element's Value Field, produced by the same encoder the writer uses.
+ * Never throws: text the SpecificCharacterSet cannot encode (e.g. Hangul in a Latin-1 dataset) falls back
+ * to padded UTF-8 bytes flagged `unencodable`, so the value can still be shown while it is being typed.
+ * @param {object} node
+ * @param {string} charset SpecificCharacterSet in effect for the node ('' for File Meta).
+ * @param {boolean} [littleEndian]
+ * @returns {{ bytes: Uint8Array, error: string|null, unencodable?: boolean, padded?: boolean }}
+ */
+export function encodeNodePreviewBytes(node, charset, littleEndian = true) {
+  if (!node || node.isSequence) return { bytes: new Uint8Array(0), error: null };
+  if ((node.encapsulated || node.undefinedLength) && node.rawBytes instanceof Uint8Array) {
+    return { bytes: node.rawBytes, error: null };
+  }
+  const group = node.group ?? parseInt(String(node.tag || '').slice(0, 4), 16);
+  const element = node.element ?? parseInt(String(node.tag || '').slice(4), 16);
+  const target = node.group === undefined || node.element === undefined ? { ...node, group, element } : node;
+  // A numeric edit that does not validate has no encoded form yet; validation is reported elsewhere.
+  if ((NUMERIC_VRS.has(node.vr) || node.vr === 'AT') && !validateVrValue(node.vr, node.value, tagHex(group, element)).valid &&
+      !(node.status === 'unchanged' && node.rawBytes instanceof Uint8Array)) {
+    return { bytes: new Uint8Array(0), error: null };
+  }
+  try {
+    const { body, padded } = encodeNodeValueBody(target, charset ?? '', littleEndian);
+    return { bytes: body, error: null, padded: Boolean(padded) };
+  } catch (err) {
+    const error = err?.message || String(err);
+    if (node.isBinary || NUMERIC_VRS.has(node.vr) || node.vr === 'AT') {
+      return { bytes: node.rawBytes instanceof Uint8Array ? node.rawBytes : new Uint8Array(0), error, unencodable: true, padded: false };
+    }
+    const utf8 = new TextEncoder().encode(node.value ?? '');
+    const bytes = padEven(utf8, NULL_PAD_VRS.has(node.vr) ? 0x00 : 0x20);
+    return { bytes, error, unencodable: true, padded: bytes !== utf8 };
+  }
 }
 
 function validateNumericValue(node, tag) {
@@ -407,9 +448,27 @@ function checkRequiredMeta(activeMeta) {
  * @returns {Promise<Uint8Array>}
  */
 export async function writeDicomDocument(doc) {
+  return (await writeDicomDocumentWithLayout(doc)).bytes;
+}
+
+/**
+ * Serialize the document and report where its structural parts landed, collected during the single
+ * serialization pass (no re-parse of the output).
+ * - preambleOffset / dicmOffset: 0 / 128 for Part 10 output, otherwise null.
+ * - mainOffset: start of the main dataset (after File Meta), 0 without a Part 10 header.
+ * - pixelOffset: tag start of the top-level (7FE0,0010) Pixel Data, or null when absent or when the
+ *   main dataset is deflated (its bytes are compressed, so no element offset exists in the output).
+ * - deflated: whether the main dataset is written with the Deflated transfer syntax.
+ * @param {object} doc
+ * @returns {Promise<{ bytes: Uint8Array, landmarks: { preambleOffset: number|null, dicmOffset: number|null,
+ *   mainOffset: number, pixelOffset: number|null, deflated: boolean } }>}
+ */
+export async function writeDicomDocumentWithLayout(doc) {
   const parts = [];
   let directory;
   let mainOffset = 0;
+  const deflated = Boolean(doc.wasDeflated);
+  const landmarks = { preambleOffset: null, dicmOffset: null, mainOffset: 0, pixelOffset: null, deflated };
 
   if (doc.hasPart10Header) {
     // 128-byte preamble + "DICM"
@@ -418,6 +477,8 @@ export async function writeDicomDocument(doc) {
       : new Uint8Array(128);
     const dicm = new Uint8Array([0x44, 0x49, 0x43, 0x4d]);
     parts.push(preamble, dicm);
+    landmarks.preambleOffset = 0;
+    landmarks.dicmOffset = preamble.length;
 
     const originalMeta = doc.metaNodes || [];
     const retainedMeta = originalMeta.filter((n) => n.status !== 'deleted' &&
@@ -483,12 +544,17 @@ export async function writeDicomDocument(doc) {
     mainOffset = preamble.length + dicm.length + metaLenHeader.length + metaLenVal.length + metaBody.length;
   }
 
-  const rootLayout = directory ? (node, position, chunk) => {
+  landmarks.mainOffset = mainOffset;
+  let pixelPosition = null;
+  const rootLayout = (node, position, chunk) => {
+    if (node.group === 0x7fe0 && node.element === 0x0010) pixelPosition = position;
+    if (!directory) return;
     if (node.tag === '00041200' || node.tag === '00041202') rememberDirectoryLink(directory.rootLinks, node, position, chunk);
     if (node.tag === '00041220') directory.sequenceStart = position;
-  } : undefined;
+  };
   const mainBytesRaw = serializeDatasetNodes(doc.datasetNodes, doc.explicit, doc.littleEndian, '', rootLayout, directory);
   if (directory) relocateDirectoryOffsets(mainBytesRaw, directory, mainOffset);
-  parts.push(doc.wasDeflated ? await deflateRawBytes(mainBytesRaw) : mainBytesRaw);
-  return concatUint8Arrays(parts);
+  if (!deflated && pixelPosition !== null) landmarks.pixelOffset = mainOffset + pixelPosition;
+  parts.push(deflated ? await deflateRawBytes(mainBytesRaw) : mainBytesRaw);
+  return { bytes: concatUint8Arrays(parts), landmarks };
 }
