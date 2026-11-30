@@ -82,13 +82,13 @@ All parsing, editing, VR validation, multi-file comparison, anonymization, pixel
 
 ## Project Structure
 
-- `src/dicom/` — DOM-free DICOM core: Part 10/raw parser, byte-preserving writer with serialization landmarks, `DicomDocumentSession` (edits, undo/redo, save baseline), PS3.6 dictionary & VR specs, character set codec, de-identification/anonymizer, QA checker, Structured Report parser, `dcmdump`/DICOM JSON formatters, pixel decoder/renderer, and `PixelViewportSession`.
-- `src/state/` — Workspace state store (`store.js`) managing open document sessions, active selection, view modes, and batch workflows.
+- `src/dicom/` — DOM-free DICOM core: Part 10/raw parser, byte-preserving writer with serialization landmarks, `DicomDocumentSession` (edits, undo/redo, save baseline), PS3.6 dictionary & VR specs, character set codec, de-identification/anonymizer, tag query & tree projection (`tagQuery.js`), QA checker, Structured Report parser, `dcmdump`/DICOM JSON formatters, pixel decoder/renderer, and `PixelViewportSession`.
+- `src/state/` — Workspace state store (`store.js`) and command/view-mode controller (`workspaceController.js`) managing open document sessions, active selection, view modes, shortcuts, and batch workflows.
 - `src/io/` — Local file I/O (`fileIo.js`) and platform adapter seam (`platformIo.js`) for file open, `.dcm.gz` decompression, direct overwrite, Save As, folder save, and ZIP export.
 - `src/ui/` — Vanilla ES module UI views (`treeView.js`, `inspector.js`, `pixelPanel.js`, `srView.js`, `rawView.js`, `compareView.js`, `fileTabs.js`, `fileList.js`, `modals.js`, `popupMenu.js`).
 - `src/utils/` — Shared UI helpers (`uiHelpers.js`) and ZIP archive writer (`zipWriter.js`).
 - `src/main.js`, `src/i18n.js`, `src/styles.css`, `sw.js` — App bootstrap, EN/KO localization, dual-style CSS, and offline PWA Service Worker.
-- `tests/` — Node.js `node:test` suites covering DICOM core, regressions, anonymizer, pixel viewport session, file I/O, UI/store state, and PWA/docs/architecture guards.
+- `tests/` — Node.js `node:test` suites covering DICOM core, regressions, anonymizer, tag query/projection, pixel viewport session, workspace controller, file I/O, UI/store state, and PWA/docs/architecture guards.
 
 ---
 
@@ -106,7 +106,7 @@ No build step is required.
   ```bash
   node --test tests/*.test.mjs
   ```
-  Runs all test suites under `tests/` (`dicom-core`, `dicom-regressions`, `anonymizer`, `pixel-session`, `file-io`, `ui-state`, and `pwa-docs-dcmdump`).
+  Runs all 9 test suites under `tests/` (`dicom-core`, `dicom-regressions`, `anonymizer`, `tag-query`, `pixel-session`, `workspace-controller`, `file-io`, `ui-state`, and `pwa-docs-dcmdump`).
 - **Domain Glossary:** See [GLOSSARY.md](./GLOSSARY.md) for the canonical domain terminology used across the editor.
 
 ## Deployment (GitHub Pages)
