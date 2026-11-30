@@ -5,8 +5,9 @@
 import { validateVrValue, BINARY_VRS } from './vrSpec.js';
 import { formatTag, tagHex, lookupTag } from './dictionary.js';
 import { genNodeId } from './parser.js';
-import { generateDicomUid, isWellKnownDicomUid } from './uid.js';
-import { getPhiTagInfo, isPhiNode, shiftDicomDateValue } from './phiSpec.js';
+import { isPhiNode, isPreservedUidNode, markAnonymizationSaved } from './anonymizer.js';
+
+export { isPreservedUidNode };
 
 export const DICOMDIR_SOP_CLASS = '1.2.840.10008.1.3.10';
 
@@ -82,31 +83,6 @@ export function canEditNodeValue(node, info = null, doc = null) {
 export function canRestoreDeletedNode(node, parentList) {
   if (!node || node.status !== 'deleted') return true;
   return !(parentList || []).some((n) => n !== node && n.tag === node.tag && n.status !== 'deleted');
-}
-
-// UIDs that name standard/external definitions (classes, transfer syntaxes, coding schemes, mapping
-// resources, context groups) rather than this instance; remapping them would break their meaning.
-const PRESERVED_UID_TAGS = new Set([
-  '00020010', '00020012', '0008010C', '0008010D', '00080117', '00080118', '00041510', '00041512',
-]);
-const PRESERVED_UID_KEYWORD_RE =
-  /SOPClass|ClassUID|TransferSyntaxUID|CodingSchemeUID|MappingResourceUID|ContextUID|ContextGroupExtensionCreatorUID/;
-
-export function isPreservedUidNode(node) {
-  return PRESERVED_UID_TAGS.has(node?.tag) || PRESERVED_UID_KEYWORD_RE.test(node?.keyword || '');
-}
-
-// Text VRs an Explicit UN element may safely be re-encoded into when its dictionary VR is known.
-const TEXT_REENCODE_VRS = new Set([
-  'AE', 'AS', 'CS', 'DA', 'DS', 'DT', 'IS', 'LO', 'LT', 'PN', 'SH', 'ST', 'TM', 'UC', 'UI', 'UR', 'UT',
-]);
-
-function truncateAtWordBoundary(str, maxLen = 64) {
-  const clean = String(str || '').trim();
-  if (clean.length <= maxLen) return clean;
-  const slice = clean.slice(0, maxLen);
-  const lastSpace = slice.lastIndexOf(' ');
-  return (lastSpace > maxLen * 0.5 ? slice.slice(0, lastSpace) : slice).trimEnd();
 }
 
 function insertSorted(list, node) {
@@ -373,6 +349,10 @@ export class DicomDocumentSession {
     if (editedNodeId) affected.add(editedNodeId);
     this.lastAffectedIds = [...affected];
     this.lastEditAffectsPixel = Boolean(cmd.affectsPixel);
+  }
+
+  executeCommand(cmd) {
+    this._executeCommand(cmd);
   }
 
   _executeCommand(cmd) {
@@ -728,285 +708,6 @@ export class DicomDocumentSession {
     }
   }
 
-  static emptyAnonymizationPreview() {
-    return {
-      tagChanges: 0, dateShifts: 0, privateDeletes: 0, uidChanges: 0, totalChanges: 0,
-      unsafePhiTags: [], deidentifiedBlocked: false,
-    };
-  }
-
-  previewAnonymization(rules, opts) {
-    return (this.doc && this._buildAnonymizeCommand(rules, opts)?.breakdown) ??
-      DicomDocumentSession.emptyAnonymizationPreview();
-  }
-
-  applyAnonymization(rules, opts) {
-    const plan = this.planAnonymization(rules, opts);
-    plan.apply();
-    return { changeCount: plan.changeCount, unsafePhiTags: plan.unsafePhiTags };
-  }
-
-  planAnonymization(rules, opts) {
-    const built = this.doc && this._buildAnonymizeCommand(rules, opts);
-    return {
-      changeCount: built?.changeCount ?? 0,
-      unsafePhiTags: built?.breakdown.unsafePhiTags ?? [],
-      apply: () => {
-        if (built?.cmd) this._executeCommand(built.cmd);
-      },
-    };
-  }
-
-  /**
-   * Internal helper: build an undoable anonymization command for any given doc.
-   * Supports recursive PHI presets (replace/empty/remove), Private tag stripping,
-   * consistent UID regeneration while preserving class and encoding identifiers, and deidentified flag.
-   */
-  _buildAnonymizeCommand(rules, opts = {}) {
-    const doc = this.doc;
-    const {
-      markDeidentified = false,
-      methodText = '',
-      stripPrivate = false,
-      regenerateUids = false,
-      shiftDates = false,
-      dateShiftDays = 0,
-      sharedUidMap = new Map(),
-      onDateSkipped,
-    } = opts;
-
-    const ruleMap = new Map(
-      (rules || []).map((r) => [
-        r.tag,
-        {
-          action: r.action || 'replace',
-          replacement: r.replacement ?? '',
-        },
-      ])
-    );
-    const snapshots = [];
-    const removedNodes = [];
-    const restoredDeletes = [];
-    const unsafePhiTags = [];
-    const scrubFileMeta = doc.hasPart10Header && (
-      ruleMap.size > 0 || markDeidentified || stripPrivate || regenerateUids || (shiftDates && dateShiftDays)
-    );
-    let dateShiftCount = 0;
-    let uidChangeCount = 0;
-    let privateDeleteCount = 0;
-
-    const mapSingleUid = (raw) => {
-      const trimmed = String(raw || '').trim();
-      if (!trimmed || isWellKnownDicomUid(trimmed)) return raw;
-      if (sharedUidMap.has(trimmed)) return sharedUidMap.get(trimmed);
-      const next = generateDicomUid();
-      sharedUidMap.set(trimmed, next);
-      return next;
-    };
-
-    const walk = (nodes) => {
-      for (const n of nodes || []) {
-        if (n.status === 'deleted') continue;
-
-        if (stripPrivate && n.isPrivate) {
-          removedNodes.push({ node: n, parentList: nodes });
-          privateDeleteCount++;
-          continue;
-        }
-
-        if (scrubFileMeta && nodes === doc.metaNodes && getPhiTagInfo(n.tag)?.action === 'X') {
-          removedNodes.push({ node: n, parentList: nodes });
-          continue;
-        }
-
-        const rule = ruleMap.get(n.tag);
-        if (rule && rule.action === 'remove' && !getReadOnlyTagMessage(n.tag, doc)) {
-          removedNodes.push({ node: n, parentList: nodes });
-          continue;
-        }
-
-        if (n.isSequence) {
-          for (const item of n.items || []) walk(item.children);
-          continue;
-        }
-        if (getReadOnlyTagMessage(n.tag, doc)) continue;
-        if (n.isBinary) {
-          // A targeted PHI tag stored as Explicit UN must not be skipped silently: re-encode it with its
-          // known text dictionary VR, or report it as unhandled so the file is not marked de-identified.
-          if (!rule) continue;
-          const dictVr = lookupTag(n.group, n.element).vr;
-          if (n.vr === 'UN' && n.tag !== '7FE00010' && TEXT_REENCODE_VRS.has(dictVr)) {
-            const nextValue = rule.action === 'empty' ? '' : rule.replacement;
-            snapshots.push({
-              node: n,
-              prevValue: n.value,
-              nextValue,
-              reencode: {
-                prev: { vr: n.vr, isBinary: true, rawBytes: n.rawBytes, encodedVr: n.encodedVr, rawCharset: n.rawCharset },
-                next: { vr: dictVr, isBinary: false, rawBytes: null, encodedVr: undefined, rawCharset: undefined },
-              },
-            });
-          } else {
-            unsafePhiTags.push(n.formattedTag || n.tag);
-          }
-          continue;
-        }
-
-        let nextVal = rule
-          ? rule.action === 'empty'
-            ? ''
-            : rule.replacement
-          : undefined;
-        let isDateShift = false;
-        let isUidChange = false;
-
-        if (regenerateUids && !rule && !isPreservedUidNode(n) && n.vr === 'UI' && n.value) {
-          const remapped = String(n.value)
-            .split('\\')
-            .map(mapSingleUid)
-            .join('\\');
-          if (remapped !== n.value) {
-            nextVal = remapped;
-            isUidChange = true;
-          }
-        }
-
-        if (
-          nextVal === undefined &&
-          shiftDates &&
-          dateShiftDays &&
-          (n.vr === 'DA' || n.vr === 'DT') &&
-          n.value
-        ) {
-          const shifted = shiftDicomDateValue(n.value, n.vr, dateShiftDays, onDateSkipped);
-          if (shifted !== n.value) {
-            nextVal = shifted;
-            isDateShift = true;
-          }
-        }
-
-        if (nextVal !== undefined && n.value !== nextVal) {
-          if (isDateShift) dateShiftCount++;
-          if (isUidChange) uidChangeCount++;
-          snapshots.push({
-            node: n,
-            prevValue: n.value,
-            nextValue: nextVal,
-          });
-        }
-      }
-    };
-    walk(doc.metaNodes);
-    walk(doc.datasetNodes);
-
-    const addedNodes = [];
-    const upsertRootTag = (group, element, hex, vr, targetVal) => {
-      const existing = doc.datasetNodes.find((n) => n.tag === hex && n.status !== 'deleted');
-      if (existing) {
-        if (existing.value !== targetVal) {
-          snapshots.push({
-            node: existing,
-            prevValue: existing.value,
-            nextValue: targetVal,
-          });
-        }
-        return;
-      }
-      const deletedExisting = doc.datasetNodes.find(
-        (n) => n.tag === hex && n.status === 'deleted' && !n.isSequence && !n.isBinary
-      );
-      if (deletedExisting) {
-        restoredDeletes.push({
-          node: deletedExisting,
-          parentList: doc.datasetNodes,
-          prevValue: deletedExisting.value,
-          nextValue: targetVal,
-        });
-        return;
-      }
-      addedNodes.push(createNode({ group, element, vr, value: targetVal }));
-    };
-
-    // PatientIdentityRemoved=YES would be a false claim while a targeted PHI tag stays unhandled.
-    const deidentifiedBlocked = markDeidentified && unsafePhiTags.length > 0;
-    if (markDeidentified && !deidentifiedBlocked) {
-      upsertRootTag(0x0012, 0x0062, '00120062', 'CS', 'YES');
-      const cleanMethod = truncateAtWordBoundary(methodText, 64);
-      if (cleanMethod) {
-        upsertRootTag(0x0012, 0x0063, '00120063', 'LO', cleanMethod);
-      }
-    }
-
-    const tagChanges = snapshots.length + removedNodes.length + restoredDeletes.length + addedNodes.length;
-    const prevDeidentified = Boolean(doc.deidentified);
-    const changeCount = tagChanges ||
-      Number(markDeidentified && !deidentifiedBlocked && doc.hasPart10Header && !prevDeidentified);
-    const breakdown = {
-      tagChanges: tagChanges - dateShiftCount - uidChangeCount - privateDeleteCount,
-      dateShifts: dateShiftCount,
-      privateDeletes: privateDeleteCount,
-      uidChanges: uidChangeCount,
-      totalChanges: changeCount,
-      unsafePhiTags,
-      deidentifiedBlocked,
-    };
-    if (changeCount === 0) return unsafePhiTags.length > 0 ? { changeCount, breakdown, cmd: null } : null;
-    const setDeidentified = (value) => {
-      doc.deidentified = value;
-      doc.deidentificationChanged = doc.hasPart10Header && value !== this._savedDeidentified;
-    };
-
-    const applyEncoding = (node, enc) => {
-      node.vr = enc.vr;
-      node.isBinary = enc.isBinary;
-      node.rawBytes = enc.rawBytes;
-      node.encodedVr = enc.encodedVr;
-      node.rawCharset = enc.rawCharset;
-    };
-
-    return {
-      changeCount,
-      breakdown,
-      cmd: {
-        label: 'Batch Anonymize',
-        affectsPixel: snapshots.some(({ node }) => this._isPixelDisplayTag(node.tag)) ||
-          removedNodes.some(({ node }) => this._isPixelDisplayTag(node.tag)),
-        redo: () => {
-          for (const s of snapshots) {
-            if (s.reencode) applyEncoding(s.node, s.reencode.next);
-            applyNodeValue(s.node, s.nextValue);
-          }
-          for (const r of restoredDeletes) {
-            this._setRestoredValue(r.node, r.parentList, r.nextValue);
-          }
-          for (const d of removedNodes) {
-            this._deleteNode(d.node, d.parentList);
-          }
-          for (const node of addedNodes) {
-            this._restoreNode(node, doc.datasetNodes);
-          }
-          setDeidentified(true);
-        },
-        undo: () => {
-          for (const s of snapshots) {
-            if (s.reencode) applyEncoding(s.node, s.reencode.prev);
-            applyNodeValue(s.node, s.prevValue);
-          }
-          for (const r of restoredDeletes) {
-            this._undoRestoredValue(r.node, r.parentList, r.prevValue);
-          }
-          for (const d of removedNodes) {
-            this._restoreNode(d.node, d.parentList);
-          }
-          for (const node of addedNodes) {
-            this._deleteNode(node, doc.datasetNodes);
-          }
-          setDeidentified(prevDeidentified);
-        },
-      },
-    };
-  }
-
   static emptyStats() {
     return {
       total: 0,
@@ -1070,7 +771,7 @@ export class DicomDocumentSession {
       return false;
     }
     doc.needsResave = false;
-    doc.deidentificationChanged = false;
+    markAnonymizationSaved(doc);
     this._savedDeidentified = Boolean(doc.deidentified);
     this._syncFileMeta(true);
     const clean = (list, inheritedCharset = '') => {

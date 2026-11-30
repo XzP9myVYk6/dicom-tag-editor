@@ -1098,7 +1098,8 @@ test('anonymization re-encodes Explicit UN standard PHI tags with their text dic
   assert.ok(preview.tagChanges >= 2, `preview counts UN PHI tags (${preview.tagChanges})`);
   assert.deepEqual(preview.unsafePhiTags, []);
 
-  store.applyAnonymization(rules, { markDeidentified: true, methodText: 'Basic' });
+  const result = store.applyAnonymization(rules, { markDeidentified: true, methodText: 'Basic' });
+  assert.deepEqual(result, preview);
   assert.equal(pn.vr, 'PN');
   assert.equal(pn.isBinary, false);
   assert.equal(pn.value, 'ANONYMOUS');
@@ -1134,8 +1135,9 @@ test('anonymization reports unhandled binary PHI tags and refuses PatientIdentit
   assert.deepEqual(preview.unsafePhiTags, [pn.formattedTag]);
   assert.equal(preview.deidentifiedBlocked, true);
 
-  store.applyAnonymization(rules, opts);
-  assert.deepEqual(store.lastAnonymizeUnsafePhiTags, [pn.formattedTag]);
+  const singleResult = store.applyAnonymization(rules, opts);
+  assert.deepEqual(singleResult, preview);
+  assert.equal(singleResult.deidentifiedBlocked, true);
   assert.equal(doc.datasetNodes.some((n) => n.tag === '00120062' && n.status !== 'deleted'), false);
   assert.equal(pn.value, '[Binary OB: 8 B]');
 
@@ -1145,6 +1147,28 @@ test('anonymization reports unhandled binary PHI tags and refuses PatientIdentit
   assert.equal(res.unsafePhiFiles, 1);
   assert.deepEqual(res.unsafePhiTags, [pn.formattedTag]);
   assert.equal(other.datasetNodes.find((n) => n.tag === '00120062')?.value, 'YES');
+});
+
+test('all-files anonymization preview lazily parses files and reports the same failures as apply', async () => {
+  const bytes = await generateSampleDicomBuffer();
+  const store = new AppStore();
+  await store.loadFileItems([
+    { name: 'first.dcm', arrayBuffer: bytes },
+    { name: 'second.dcm', arrayBuffer: bytes.slice(0) },
+    { name: 'broken.dcm', arrayBuffer: new ArrayBuffer(0) },
+  ]);
+  assert.equal(store.files[1].doc, null);
+  const rules = [{ tag: '00100010', replacement: 'ANON' }];
+  const preview = await store.previewAnonymizationAllFiles(rules);
+  assert.equal(preview.affectedFiles, 2);
+  assert.deepEqual(preview.perFileErrors.map(({ fileName }) => fileName), ['broken.dcm']);
+  assert.equal(store.files[1].session.undoStack.length, 0);
+  assert.notEqual(patientName(store.files[1].doc).value, 'ANON');
+
+  const applied = await store.applyAnonymizationAllFiles(rules);
+  assert.deepEqual(applied, preview);
+  assert.equal(patientName(store.files[1].doc).value, 'ANON');
+  assert.equal(store.files[1].session.undoStack.length, 1);
 });
 
 test('anonymize modal shows unsafe PHI, starts with exact Basic options, and warns when Private tags are kept', async (tc) => {

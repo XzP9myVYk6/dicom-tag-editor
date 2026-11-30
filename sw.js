@@ -24,6 +24,7 @@ const PRECACHE_URLS = [
   './src/io/platformIo.js',
   './src/utils/uiHelpers.js',
   './src/utils/zipWriter.js',
+  './src/dicom/anonymizer.js',
   './src/dicom/calendar.js',
   './src/dicom/charset.js',
   './src/dicom/dcmdump.js',

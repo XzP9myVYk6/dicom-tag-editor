@@ -8,7 +8,7 @@
 import { ALL_VR_CODES, getVrSpec, validateVrValue } from '../dicom/vrSpec.js';
 import { parseTagString, searchDictionary, lookupTag, tagHex } from '../dicom/dictionary.js';
 import { formatByteSize } from '../dicom/parser.js';
-import { ANONYMIZE_PRESET_TAGS, ANONYMIZE_PROFILES } from '../dicom/phiSpec.js';
+import { ANONYMIZE_PRESET_TAGS, ANONYMIZE_PROFILES, inspectAnonymizationTargets } from '../dicom/anonymizer.js';
 import { runDicomQaCheck } from '../dicom/qaChecker.js';
 import { canRestoreDeletedNode, getReadOnlyTagMessage } from '../state/store.js';
 import { copyTextToClipboard } from '../utils/uiHelpers.js';
@@ -415,26 +415,11 @@ export class ModalManager {
   openAnonymize() {
     if (!this.store.doc) return;
 
-    // Inspect current values recursively (including nested SR PersonName)
-    const currentMap = new Map();
-    const collectCur = (nodes) => {
-      for (const n of nodes || []) {
-        if (n.status === 'deleted') continue;
-        if (n.isSequence) {
-          for (const item of n.items || []) collectCur(item.children);
-        } else if (!currentMap.has(n.tag)) {
-          // Binary/UN-encoded PHI still exists and is shown (as its placeholder) instead of "missing".
-          currentMap.set(n.tag, n.value);
-        }
-      }
-    };
-    collectCur(this.store.doc.datasetNodes);
-
+    const targets = inspectAnonymizationTargets(this.store.doc);
     let activeProfile = 'basic';
 
     const rowsHtml = ANONYMIZE_PRESET_TAGS.map((p) => {
-      const exists = currentMap.has(p.tag);
-      const curVal = exists ? currentMap.get(p.tag) : null;
+      const target = targets.get(p.tag);
       const formatted = `(${p.tag.slice(0, 4)},${p.tag.slice(4, 8)})`;
       const checked = p.profiles.includes(activeProfile) ? 'checked' : '';
       const action = p.action || 'replace';
@@ -443,11 +428,11 @@ export class ModalManager {
         ? `<input type="text" class="input input-sm" data-anon-val="${p.tag}" data-anon-action="remove" value="" placeholder="${escapeHtml(t('modalAnonRemoveAction'))}" disabled />`
         : `<input type="text" class="input input-sm" data-anon-val="${p.tag}" data-anon-action="${escapeHtml(action)}" value="${escapeHtml(action === 'empty' ? '' : (p.replacement ?? ''))}" placeholder="${escapeHtml(t('modalAnonClearPh'))}" />`;
       return `
-        <tr class="${exists ? '' : 'muted'}">
+        <tr class="${target ? '' : 'muted'}">
           <td><input type="checkbox" data-anon-check="${p.tag}" ${checked} /></td>
           <td class="mono">${formatted}</td>
           <td>${escapeHtml(p.label)}</td>
-          <td class="mono small">${exists ? escapeHtml(curVal || '(empty)') : `<span class="muted">${escapeHtml(t('modalAnonMissing'))}</span>`}</td>
+          <td class="mono small">${target ? escapeHtml(target.value || '(empty)') : `<span class="muted">${escapeHtml(t('modalAnonMissing'))}</span>`}</td>
           <td>${valInputHtml}</td>
         </tr>
       `;
@@ -547,6 +532,7 @@ export class ModalManager {
     const dateDaysInp = this.root.querySelector('#anon-date-days');
     const stripPrivateCb = this.root.querySelector('#anon-strip-private');
     const regenUidCb = this.root.querySelector('#anon-regen-uid');
+    const allFilesCb = this.root.querySelector('#anon-all-files');
     const previewBar = this.root.querySelector('#anon-preview-bar');
     const privateWarn = this.root.querySelector('#anon-private-warn');
     const unsafeBox = this.root.querySelector('#anon-unsafe-phi');
@@ -567,11 +553,10 @@ export class ModalManager {
           });
         }
       });
-      const profileDef = ANONYMIZE_PROFILES[activeProfile] || ANONYMIZE_PROFILES.basic;
       const days = parseInt(dateDaysInp.value, 10);
       const opts = {
+        profile: activeProfile,
         markDeidentified: markDeidCb.checked,
-        methodText: profileDef.methodText,
         stripPrivate: stripPrivateCb.checked,
         regenerateUids: regenUidCb.checked,
         shiftDates: shiftDatesCb.checked,
@@ -580,20 +565,31 @@ export class ModalManager {
       return { rules, opts };
     };
 
-    const updatePreview = () => {
-      dateDaysInp.disabled = !shiftDatesCb.checked;
-      const { rules, opts } = collectRulesAndOpts();
-      const b = this.store.previewAnonymization(rules, opts);
+    let previewVersion = 0;
+    const renderPreview = (result) => {
       previewBar.textContent = t('modalAnonPreview', {
-        tags: b.tagChanges,
-        dates: b.dateShifts,
-        priv: b.privateDeletes,
-        uids: b.uidChanges,
+        tags: result.tagChanges,
+        dates: result.dateShifts,
+        priv: result.privateDeletes,
+        uids: result.uidChanges,
       });
-      privateWarn.classList.toggle('hidden', stripPrivateCb.checked);
-      const unsafe = b.unsafePhiTags || [];
+      const unsafe = result.unsafePhiTags;
       unsafeBox.classList.toggle('hidden', unsafe.length === 0);
       unsafeText.textContent = unsafe.length ? t('modalAnonUnsafePhi', { tags: unsafe.join(', ') }) : '';
+    };
+
+    const updatePreview = () => {
+      const version = ++previewVersion;
+      dateDaysInp.disabled = !shiftDatesCb.checked;
+      privateWarn.classList.toggle('hidden', stripPrivateCb.checked);
+      const { rules, opts } = collectRulesAndOpts();
+      if (allFilesCb?.checked) {
+        void this.store.previewAnonymizationAllFiles(rules, opts).then((result) => {
+          if (version === previewVersion && !this.root.classList.contains('hidden')) renderPreview(result);
+        });
+      } else {
+        renderPreview(this.store.previewAnonymization(rules, opts));
+      }
     };
 
     // Single source of truth for a profile's options, used both on first open and on re-click.
@@ -626,35 +622,30 @@ export class ModalManager {
 
     this.root.querySelector('#btn-apply-anon').addEventListener('click', async () => {
       const { rules, opts } = collectRulesAndOpts();
-      const allFilesCb = this.root.querySelector('#anon-all-files');
-      const applyAll = Boolean(allFilesCb && allFilesCb.checked && this.store.files.length > 1);
+      const applyAll = Boolean(allFilesCb?.checked);
+      previewVersion++;
       this.close();
 
       try {
-        if (applyAll) {
-          const res = await this.store.applyAnonymizationAllFiles(rules, opts);
-          this.callbacks.onToast?.(
-            res.affectedFiles > 0 ? t('toastBatchDone', { files: res.affectedFiles }) : t('toastAnonNone'),
-            res.affectedFiles > 0 ? 'ok' : 'info'
-          );
-          if (res.skippedFiles) this.callbacks.onToast?.(t('toastAnonSkipped', { count: res.skippedFiles }), 'warn');
-          if (res.dateSkips) this.callbacks.onToast?.(t('toastAnonDateSkipped', { count: res.dateSkips }), 'warn');
-          if (res.unsafePhiFiles) {
-            this.callbacks.onToast?.(
-              t('toastAnonUnsafePhiFiles', { files: res.unsafePhiFiles, tags: res.unsafePhiTags.join(', ') }),
-              'error'
-            );
-          }
-        } else {
-          const count = this.store.applyAnonymization(rules, opts);
-          this.callbacks.onToast?.(
-            count > 0 ? t('toastAnonDone', { count }) : t('toastAnonNone'),
-            count > 0 ? 'ok' : 'info'
-          );
-          const dateSkips = this.store.lastAnonymizeDateSkips || 0;
-          if (dateSkips) this.callbacks.onToast?.(t('toastAnonDateSkipped', { count: dateSkips }), 'warn');
-          const unsafe = this.store.lastAnonymizeUnsafePhiTags || [];
-          if (unsafe.length) this.callbacks.onToast?.(t('toastAnonUnsafePhi', { tags: unsafe.join(', ') }), 'error');
+        const result = applyAll
+          ? await this.store.applyAnonymizationAllFiles(rules, opts)
+          : this.store.applyAnonymization(rules, opts);
+        const done = applyAll
+          ? t('toastBatchDone', { files: result.affectedFiles })
+          : t('toastAnonDone', { count: result.changeCount });
+        this.callbacks.onToast?.(
+          result.affectedFiles ? done : t('toastAnonNone'),
+          result.affectedFiles ? 'ok' : 'info'
+        );
+        if (result.perFileErrors.length) {
+          this.callbacks.onToast?.(t('toastAnonSkipped', { count: result.perFileErrors.length }), 'warn');
+        }
+        if (result.dateSkips) {
+          this.callbacks.onToast?.(t('toastAnonDateSkipped', { count: result.dateSkips }), 'warn');
+        }
+        if (result.unsafePhiTags.length) {
+          const payload = { files: result.unsafePhiFiles, tags: result.unsafePhiTags.join(', ') };
+          this.callbacks.onToast?.(t(applyAll ? 'toastAnonUnsafePhiFiles' : 'toastAnonUnsafePhi', payload), 'error');
         }
       } catch (err) {
         this.callbacks.onToast?.(t('toastAnonErr', { msg: err.message }), 'error');

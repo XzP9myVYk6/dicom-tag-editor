@@ -12,10 +12,16 @@ import {
   getReadOnlyTagMessage,
   hasPixelData,
 } from '../dicom/documentSession.js';
+import {
+  ANONYMIZE_PRESET_TAGS,
+  applyAnonymizationToSessions,
+  isPreservedUidNode,
+  previewAnonymization,
+} from '../dicom/anonymizer.js';
 import { isSrDocument } from '../dicom/srParser.js';
 import { getLang, setLang as setI18nLang } from '../i18n.js';
 
-export { ANONYMIZE_PRESET_TAGS } from '../dicom/phiSpec.js';
+export { ANONYMIZE_PRESET_TAGS, isPreservedUidNode };
 export {
   canEditNodeValue,
   canRestoreDeletedNode,
@@ -23,7 +29,6 @@ export {
   getReadOnlyTagMessage,
   hasPixelData,
   isMediaStorageSopClassSynced,
-  isPreservedUidNode,
 } from '../dicom/documentSession.js';
 
 let _fileIdSeq = 1;
@@ -110,8 +115,6 @@ export class AppStore {
     this._activeOpToken = 0;
     this._pendingParses = new WeakMap();
     this.anonymizing = false;
-    this.lastAnonymizeDateSkips = 0;
-    this.lastAnonymizeUnsafePhiTags = [];
     this._batchEditing = false;
     this._busyDepth = 0;
   }
@@ -897,69 +900,66 @@ export class AppStore {
   }
 
   previewAnonymization(rules, opts = {}) {
-    return this.getActiveEntry()?.session.previewAnonymization(rules, opts) ??
-      DicomDocumentSession.emptyAnonymizationPreview();
+    return previewAnonymization(this.doc, rules, opts);
+  }
+
+  async previewAnonymizationAllFiles(rules, opts = {}) {
+    const { entries, errors } = await this._loadAnonymizationEntries();
+    const result = previewAnonymization(entries.map((entry) => entry.doc), rules, opts);
+    result.perFileErrors.unshift(...errors);
+    return result;
+  }
+
+  async _loadAnonymizationEntries() {
+    const entries = [];
+    const errors = [];
+    for (const entry of this.files.slice()) {
+      try {
+        await this.ensureEntryParsed(entry);
+        entries.push(entry);
+      } catch (error) {
+        if (this.files.includes(entry)) errors.push({ fileName: entry.name, message: error.message });
+      }
+    }
+    return { entries: entries.filter((entry) => this.files.includes(entry)), errors };
+  }
+
+  _anonymizationSession(entry) {
+    return {
+      doc: entry.doc,
+      fileName: entry.name,
+      executeCommand: (command) => {
+        entry.session.executeCommand(command);
+        if (entry.id === this.activeFileId && entry.session.lastEditAffectsPixel) {
+          this.pixelVersion++;
+        }
+      },
+    };
   }
 
   applyAnonymization(rules, opts = {}) {
-    this.lastAnonymizeDateSkips = 0;
-    this.lastAnonymizeUnsafePhiTags = [];
-    return this._editActive((session) => {
-      const result = session.applyAnonymization(rules, {
-        ...opts,
-        onDateSkipped: () => this.lastAnonymizeDateSkips++,
-      });
-      this.lastAnonymizeUnsafePhiTags = result.unsafePhiTags;
-      return result.changeCount;
-    }) ?? 0;
+    const entry = this.isBusy ? null : this.getActiveEntry();
+    const result = applyAnonymizationToSessions(entry && this._anonymizationSession(entry), rules, opts);
+    if (result.affectedFiles) this.emit('edit');
+    return result;
   }
 
   /**
    * Apply anonymization across ALL open files (preserving Study/Series/Reference UID consistency).
    */
   async applyAnonymizationAllFiles(rules, opts = {}) {
-    if (this.isBusy) {
-      return { affectedFiles: 0, totalChanges: 0, skippedFiles: 0, dateSkips: 0, unsafePhiFiles: 0, unsafePhiTags: [] };
-    }
+    if (this.isBusy) return applyAnonymizationToSessions([], rules, opts);
     this.anonymizing = true;
     try {
       this.emit('files');
-      const entries = [];
-      let skippedFiles = 0;
-      for (const entry of this.files.slice()) {
-        try {
-          await this.ensureEntryParsed(entry);
-          entries.push(entry);
-        } catch {
-          skippedFiles++;
-        }
-      }
-
-      const openEntries = entries.filter((entry) => this.files.includes(entry));
-      const sharedUidMap = new Map();
-      let dateSkips = 0;
-      const onDateSkipped = () => dateSkips++;
-      const plans = openEntries.map((entry) => ({
-        entry,
-        plan: entry.session.planAnonymization(rules, { ...opts, sharedUidMap, onDateSkipped }),
-      }));
-      let affectedFiles = 0;
-      let totalChanges = 0;
-      let unsafePhiFiles = 0;
-      const unsafeTagSet = new Set();
-      for (const { entry, plan } of plans) {
-        const { changeCount, unsafePhiTags } = plan;
-        if (unsafePhiTags.length) {
-          unsafePhiFiles++;
-          for (const tag of unsafePhiTags) unsafeTagSet.add(tag);
-        }
-        if (!changeCount) continue;
-        plan.apply();
-        if (entry.id === this.activeFileId && entry.session.lastEditAffectsPixel) this.pixelVersion++;
-        affectedFiles++;
-        totalChanges += changeCount;
-      }
-      return { affectedFiles, totalChanges, skippedFiles, dateSkips, unsafePhiFiles, unsafePhiTags: [...unsafeTagSet] };
+      const { entries, errors } = await this._loadAnonymizationEntries();
+      const result = applyAnonymizationToSessions(
+        entries.map((entry) => this._anonymizationSession(entry)),
+        rules,
+        opts
+      );
+      result.perFileErrors.unshift(...errors);
+      return result;
     } finally {
       this.anonymizing = false;
       this.emit('edit');

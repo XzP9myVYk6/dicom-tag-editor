@@ -18,11 +18,9 @@ import {
 import { getTransferSyntaxInfo, parseTagString, tagHex } from './dictionary.js';
 import { encodeDicomString } from './charset.js';
 import { DICOMDIR_SOP_CLASS, getSopInstanceUid } from './documentSession.js';
+import { DEIDENTIFIED_META_TAGS } from './anonymizer.js';
 // Same Implementation Class UID the sample generator writes.
 const IMPLEMENTATION_CLASS_UID = '1.2.826.0.1.3680043.8.498.1';
-const DEIDENTIFIED_META_REMOVALS = new Set([
-  '00020016', '00020017', '00020018', '00020026', '00020027', '00020028', '00020100', '00020102',
-]);
 
 function concatUint8Arrays(arrays) {
   let total = 0;
@@ -480,7 +478,7 @@ export async function writeDicomDocumentWithLayout(doc) {
 
     const originalMeta = doc.metaNodes || [];
     const retainedMeta = originalMeta.filter((n) => n.status !== 'deleted' &&
-      (!doc.deidentified || !DEIDENTIFIED_META_REMOVALS.has(n.tag)));
+      (!doc.deidentified || !DEIDENTIFIED_META_TAGS.has(n.tag)));
     validateActiveNodes(retainedMeta);
     // The File Meta Information Group Length is recalculated below.
     const activeMeta = retainedMeta.filter((n) => n.tag !== '00020000');

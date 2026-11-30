@@ -1222,13 +1222,13 @@ test('PHI spec, Date Shifting, upgraded Anonymizer, QA check, and transparent .d
   assert.ok(preview.privateDeletes > 0);
   assert.ok(preview.uidChanges > 0);
 
-  const count = store.applyAnonymization(ANONYMIZE_PRESET_TAGS.slice(0, 3), {
+  const { changeCount } = store.applyAnonymization(ANONYMIZE_PRESET_TAGS.slice(0, 3), {
     markDeidentified: true,
     methodText: 'Basic Application Level Confidentiality Profile',
     shiftDates: true,
     dateShiftDays: -365,
   });
-  assert.ok(count > 0);
+  assert.ok(changeCount > 0);
   assert.equal(studyDate.value, shiftDicomDateValue(origDate, 'DA', -365));
   assert.equal(cleanDoc.datasetNodes.find((n) => n.tag === '00120062')?.value, 'YES');
   assert.equal(
