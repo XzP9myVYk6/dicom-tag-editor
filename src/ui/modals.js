@@ -8,6 +8,7 @@
 import { ALL_VR_CODES, getVrSpec, validateVrValue } from '../dicom/vrSpec.js';
 import { parseTagString, searchDictionary, lookupTag, tagHex } from '../dicom/dictionary.js';
 import { formatByteSize } from '../dicom/parser.js';
+import { matchesTagQuery, tokenizeQuery } from '../dicom/tagQuery.js';
 import { ANONYMIZE_PRESET_TAGS, ANONYMIZE_PROFILES, inspectAnonymizationTargets } from '../dicom/anonymizer.js';
 import { runDicomQaCheck } from '../dicom/qaChecker.js';
 import { canRestoreDeletedNode, getReadOnlyTagMessage } from '../state/store.js';
@@ -144,22 +145,7 @@ export class ModalManager {
           <button class="btn-icon" data-modal-close>${icons.x(18)}</button>
         </div>
         <div class="modal-body modal-scroll">
-          <div class="form-group">
-            <label>${escapeHtml(t('modalAddSearchLabel'))}</label>
-            <input type="text" class="input" id="add-dict-search" placeholder="${escapeHtml(t('modalAddSearchPh'))}" autocomplete="off" />
-            <div class="dict-suggestions" id="add-dict-list"></div>
-          </div>
-
-          <div class="form-row-2">
-            <div class="form-group">
-              <label>${escapeHtml(t('modalAddTagLabel'))}</label>
-              <input type="text" class="input mono" id="add-tag-input" placeholder="(0010,4000)" />
-            </div>
-            <div class="form-group">
-              <label>${escapeHtml(t('modalAddVrLabel'))}</label>
-              <select class="input" id="add-vr-select">${vrOptions}</select>
-            </div>
-          </div>
+${tagPickerFieldsHtml('add', vrOptions, '(0010,4000)')}
 
           <div class="vr-mini-hint" id="add-vr-hint"></div>
 
@@ -178,86 +164,23 @@ export class ModalManager {
 
     this._showModal(this.root.querySelector('#add-dict-search'));
 
-    const searchInp = this.root.querySelector('#add-dict-search');
-    const listEl = this.root.querySelector('#add-dict-list');
-    const tagInp = this.root.querySelector('#add-tag-input');
-    const vrSel = this.root.querySelector('#add-vr-select');
     const vrHint = this.root.querySelector('#add-vr-hint');
-    const valInp = this.root.querySelector('#add-val-input');
-    const feedbackEl = this.root.querySelector('#add-val-feedback');
     const confirmBtn = this.root.querySelector('#btn-confirm-add');
-
-    vrSel.value = 'LO';
-
-    const updateVrHint = () => {
-      const spec = getVrSpec(vrSel.value);
-      const vrText = getLocalizedVrText(spec);
-      vrHint.innerHTML = `<strong>${spec.code} (${escapeHtml(spec.name)}):</strong> ${escapeHtml(vrText.formatHint)}`;
-      valInp.disabled = spec.category === 'sequence' || spec.category === 'binary';
-      const parsedTag = parseTagString(tagInp.value);
-      const v = validateVrValue(vrSel.value, valInp.value, parsedTag?.hex || '');
-      if (!v.valid) {
-        feedbackEl.innerHTML = `<span class="text-danger">${escapeHtml(v.messages.join(' / '))}</span>`;
-      } else {
-        feedbackEl.innerHTML = '';
-      }
-    };
-
-    const renderSuggestions = (q) => {
-      const hits = searchDictionary(q, 8);
-      if (hits.length === 0) {
-        listEl.innerHTML = `<div class="dict-empty">${escapeHtml(t('modalAddNoDict'))}</div>`;
-        return;
-      }
-      listEl.innerHTML = hits
-        .map(
-          (h) => `
-        <button type="button" class="dict-item" data-tag="${h.formattedTag}" data-vr="${h.vr}">
-          <span class="mono">${h.formattedTag}</span>
-          <span class="dict-kw">${escapeHtml(h.keyword)}</span>
-          <span class="vr-pill vr-cat-${getVrSpec(h.vr).category}">${h.vr}</span>
-        </button>
-      `
-        )
-        .join('');
-    };
-
-    renderSuggestions('');
-    updateVrHint();
-
-    searchInp.addEventListener('input', () => renderSuggestions(searchInp.value));
-    listEl.addEventListener('click', (e) => {
-      const item = e.target.closest('.dict-item');
-      if (!item) return;
-      tagInp.value = item.dataset.tag;
-      if (item.dataset.vr && ALL_VR_CODES.includes(item.dataset.vr)) {
-        vrSel.value = item.dataset.vr;
-      }
-      updateVrHint();
-      valInp.focus();
+    const picker = bindTagPicker(this.root, 'add', {
+      vrCodes: ALL_VR_CODES,
+      onUpdate: ({ vrSel, valInp }) => {
+        const spec = getVrSpec(vrSel.value);
+        const vrText = getLocalizedVrText(spec);
+        vrHint.innerHTML = `<strong>${spec.code} (${escapeHtml(spec.name)}):</strong> ${escapeHtml(vrText.formatHint)}`;
+        valInp.disabled = spec.category === 'sequence' || spec.category === 'binary';
+        return true;
+      },
     });
-
-    tagInp.addEventListener('input', () => {
-      const parsed = parseTagString(tagInp.value);
-      if (parsed) {
-        const info = lookupTag(parsed.group, parsed.element);
-        if (info.keyword !== 'UnknownTag' && info.vr && ALL_VR_CODES.includes(info.vr)) {
-          vrSel.value = info.vr;
-        }
-      }
-      updateVrHint();
-    });
-
-    vrSel.addEventListener('change', updateVrHint);
-    valInp.addEventListener('input', updateVrHint);
+    const { tagInp, vrSel, valInp } = picker;
 
     confirmBtn.addEventListener('click', () => {
-      const parsed = parseTagString(tagInp.value);
-      if (!parsed) {
-        feedbackEl.innerHTML = `<span class="text-danger">${escapeHtml(t('modalAddInvalidTag'))}</span>`;
-        tagInp.focus();
-        return;
-      }
+      const parsed = picker.parseTag();
+      if (!parsed) return;
       const res = this.store.addTag({
         group: parsed.group,
         element: parsed.element,
@@ -267,11 +190,11 @@ export class ModalManager {
         targetSection: target ? target.section : null,
       });
       if (res?.locked) {
-        feedbackEl.innerHTML = `<span class="text-danger">${escapeHtml(t(getReadOnlyTagMessage(tagHex(parsed.group, parsed.element), this.store.doc)))}</span>`;
+        picker.showReadOnly(parsed, this.store.doc);
         return;
       }
       if (res?.invalidLocation) {
-        feedbackEl.innerHTML = `<span class="text-danger">${escapeHtml(t(res.invalidLocation))}</span>`;
+        picker.showError(t(res.invalidLocation));
         tagInp.focus();
         return;
       }
@@ -283,7 +206,7 @@ export class ModalManager {
       }
     });
 
-    searchInp.focus();
+    picker.searchInp.focus();
   }
 
   /**
@@ -770,7 +693,7 @@ export class ModalManager {
 
     const buildRows = (rawQuery) => {
       const q = (rawQuery || '').trim().toLowerCase();
-      const qHex = /^[0-9a-f(),\s]+$/.test(q) ? q.replace(/[^0-9a-f]/g, '') : '';
+      const tokens = tokenizeQuery(q);
       const rows = [];
 
       for (const cmd of commands) {
@@ -784,13 +707,7 @@ export class ModalManager {
         let added = 0;
         for (const n of tagEntries) {
           if (added >= 12) break;
-          const match =
-            (qHex && n.tag.toLowerCase().includes(qHex)) ||
-            n.formattedTag.toLowerCase().includes(q) ||
-            (n.keyword && n.keyword.toLowerCase().includes(q)) ||
-            (n.name && n.name.toLowerCase().includes(q)) ||
-            (!n.isBinary && !n.isSequence && (n.value || '').toLowerCase().includes(q));
-          if (match) {
+          if (matchesTagQuery(n, tokens)) {
             rows.push({
               kind: 'tag',
               id: n.id,
@@ -905,22 +822,7 @@ export class ModalManager {
           <button class="btn-icon" data-modal-close>${icons.x(18)}</button>
         </div>
         <div class="modal-body modal-scroll">
-          <div class="form-group">
-            <label>${escapeHtml(t('modalAddSearchLabel'))}</label>
-            <input type="text" class="input" id="batch-dict-search" placeholder="${escapeHtml(t('modalAddSearchPh'))}" autocomplete="off" />
-            <div class="dict-suggestions" id="batch-dict-list"></div>
-          </div>
-
-          <div class="form-row-2">
-            <div class="form-group">
-              <label>${escapeHtml(t('modalAddTagLabel'))}</label>
-              <input type="text" class="input mono" id="batch-tag-input" placeholder="(0008,1030)" />
-            </div>
-            <div class="form-group">
-              <label>${escapeHtml(t('modalAddVrLabel'))}</label>
-              <select class="input" id="batch-vr-select">${vrOptions}</select>
-            </div>
-          </div>
+${tagPickerFieldsHtml('batch', vrOptions, '(0008,1030)')}
 
           <div class="form-group">
             <label>${escapeHtml(t('modalBatchActionLabel'))}</label>
@@ -946,82 +848,24 @@ export class ModalManager {
 
     this._showModal(this.root.querySelector('#batch-dict-search'));
 
-    const searchInp = this.root.querySelector('#batch-dict-search');
-    const listEl = this.root.querySelector('#batch-dict-list');
-    const tagInp = this.root.querySelector('#batch-tag-input');
-    const vrSel = this.root.querySelector('#batch-vr-select');
     const modeSel = this.root.querySelector('#batch-mode-select');
     const valGroup = this.root.querySelector('#batch-val-group');
-    const valInp = this.root.querySelector('#batch-val-input');
-    const feedbackEl = this.root.querySelector('#batch-val-feedback');
-
-    vrSel.value = 'LO';
-
-    const updateState = () => {
-      const isDel = modeSel.value === 'delete';
-      valGroup.classList.toggle('hidden', isDel);
-      if (!isDel) {
-        const parsedTag = parseTagString(tagInp.value);
-        const v = validateVrValue(vrSel.value, valInp.value, parsedTag?.hex || '');
-        feedbackEl.innerHTML = v.valid
-          ? ''
-          : `<span class="text-danger">${escapeHtml(v.messages.join(' / '))}</span>`;
-      }
-    };
-
-    const renderSuggestions = (q) => {
-      const hits = searchDictionary(q, 8, (h) => editableVrs.includes(h.vr));
-      if (hits.length === 0) {
-        listEl.innerHTML = `<div class="dict-empty">${escapeHtml(t('modalAddNoDict'))}</div>`;
-        return;
-      }
-      listEl.innerHTML = hits
-        .map(
-          (h) => `
-        <button type="button" class="dict-item" data-tag="${h.formattedTag}" data-vr="${h.vr}">
-          <span class="mono">${h.formattedTag}</span>
-          <span class="dict-kw">${escapeHtml(h.keyword)}</span>
-          <span class="vr-pill vr-cat-${getVrSpec(h.vr).category}">${h.vr}</span>
-        </button>
-      `
-        )
-        .join('');
-    };
-
-    renderSuggestions('');
-    updateState();
-
-    searchInp.addEventListener('input', () => renderSuggestions(searchInp.value));
-    listEl.addEventListener('click', (e) => {
-      const item = e.target.closest('.dict-item');
-      if (!item) return;
-      tagInp.value = item.dataset.tag;
-      if (editableVrs.includes(item.dataset.vr)) vrSel.value = item.dataset.vr;
-      updateState();
-      valInp.focus();
+    const picker = bindTagPicker(this.root, 'batch', {
+      vrCodes: editableVrs,
+      restrictSuggestions: true,
+      onUpdate: () => {
+        const isDel = modeSel.value === 'delete';
+        valGroup.classList.toggle('hidden', isDel);
+        return !isDel;
+      },
     });
-
-    tagInp.addEventListener('input', () => {
-      const parsed = parseTagString(tagInp.value);
-      if (parsed) {
-        const info = lookupTag(parsed.group, parsed.element);
-        if (info.keyword !== 'UnknownTag' && editableVrs.includes(info.vr)) {
-          vrSel.value = info.vr;
-        }
-      }
-      updateState();
-    });
-
-    modeSel.addEventListener('change', updateState);
-    vrSel.addEventListener('change', updateState);
-    valInp.addEventListener('input', updateState);
+    const { vrSel, valInp } = picker;
+    modeSel.addEventListener('change', picker.update);
 
     this.root.querySelector('#btn-confirm-batch').addEventListener('click', async () => {
-      const parsed = parseTagString(tagInp.value);
+      const parsed = picker.parseTag();
       if (!parsed) {
-        feedbackEl.innerHTML = `<span class="text-danger">${escapeHtml(t('modalAddInvalidTag'))}</span>`;
         valGroup.classList.remove('hidden');
-        tagInp.focus();
         return;
       }
       const res = await this.store.batchEditAcrossFiles({
@@ -1033,7 +877,7 @@ export class ModalManager {
       });
       if (res.locked) {
         valGroup.classList.remove('hidden');
-        feedbackEl.innerHTML = `<span class="text-danger">${escapeHtml(t(getReadOnlyTagMessage(tagHex(parsed.group, parsed.element), null)))}</span>`;
+        picker.showReadOnly(parsed, null);
         return;
       }
       this.close();
@@ -1043,7 +887,7 @@ export class ModalManager {
       );
     });
 
-    searchInp.focus();
+    picker.searchInp.focus();
   }
 
   /**
@@ -1351,4 +1195,130 @@ export class ModalManager {
       }
     });
   }
+}
+
+/**
+ * Shared tag-picker form fields (dictionary search + suggestions, tag input, VR select)
+ * used by Add Tag and Batch Edit. Element ids are `${prefix}-dict-search`, `${prefix}-dict-list`,
+ * `${prefix}-tag-input` and `${prefix}-vr-select`.
+ */
+function tagPickerFieldsHtml(prefix, vrOptionsHtml, tagPlaceholder) {
+  return `
+          <div class="form-group">
+            <label>${escapeHtml(t('modalAddSearchLabel'))}</label>
+            <input type="text" class="input" id="${prefix}-dict-search" placeholder="${escapeHtml(t('modalAddSearchPh'))}" autocomplete="off" />
+            <div class="dict-suggestions" id="${prefix}-dict-list"></div>
+          </div>
+
+          <div class="form-row-2">
+            <div class="form-group">
+              <label>${escapeHtml(t('modalAddTagLabel'))}</label>
+              <input type="text" class="input mono" id="${prefix}-tag-input" placeholder="${tagPlaceholder}" />
+            </div>
+            <div class="form-group">
+              <label>${escapeHtml(t('modalAddVrLabel'))}</label>
+              <select class="input" id="${prefix}-vr-select">${vrOptionsHtml}</select>
+            </div>
+          </div>
+  `;
+}
+
+/**
+ * Wire the tag picker rendered by {@link tagPickerFieldsHtml} plus `${prefix}-val-input` and
+ * `${prefix}-val-feedback`: dictionary autocomplete limited to `vrCodes`, VR auto-fill from the
+ * dictionary when a known tag is typed or picked, and live value validation feedback.
+ *
+ * @param {HTMLElement} root
+ * @param {string} prefix
+ * @param {{ vrCodes: string[], restrictSuggestions?: boolean, defaultVr?: string,
+ *   onUpdate?: (els: { tagInp: HTMLInputElement, vrSel: HTMLSelectElement, valInp: HTMLInputElement }) => boolean }} opts
+ *   `vrCodes` gates VR auto-fill; with `restrictSuggestions` it also filters dictionary hits.
+ *   `onUpdate` runs before validation on every change; return false to skip value validation.
+ */
+function bindTagPicker(root, prefix, { vrCodes, restrictSuggestions = false, defaultVr = 'LO', onUpdate }) {
+  const searchInp = root.querySelector(`#${prefix}-dict-search`);
+  const listEl = root.querySelector(`#${prefix}-dict-list`);
+  const tagInp = root.querySelector(`#${prefix}-tag-input`);
+  const vrSel = root.querySelector(`#${prefix}-vr-select`);
+  const valInp = root.querySelector(`#${prefix}-val-input`);
+  const feedbackEl = root.querySelector(`#${prefix}-val-feedback`);
+  const allowsVr = (vr) => Boolean(vr) && vrCodes.includes(vr);
+
+  const showError = (msg) => {
+    feedbackEl.innerHTML = `<span class="text-danger">${escapeHtml(msg)}</span>`;
+  };
+
+  const update = () => {
+    const validate = onUpdate ? onUpdate({ tagInp, vrSel, valInp }) !== false : true;
+    if (!validate) return;
+    const parsedTag = parseTagString(tagInp.value);
+    const v = validateVrValue(vrSel.value, valInp.value, parsedTag?.hex || '');
+    if (v.valid) feedbackEl.innerHTML = '';
+    else showError(v.messages.join(' / '));
+  };
+
+  const renderSuggestions = (q) => {
+    const hits = searchDictionary(q, 8, restrictSuggestions ? (h) => allowsVr(h.vr) : undefined);
+    if (hits.length === 0) {
+      listEl.innerHTML = `<div class="dict-empty">${escapeHtml(t('modalAddNoDict'))}</div>`;
+      return;
+    }
+    listEl.innerHTML = hits
+      .map(
+        (h) => `
+        <button type="button" class="dict-item" data-tag="${h.formattedTag}" data-vr="${h.vr}">
+          <span class="mono">${h.formattedTag}</span>
+          <span class="dict-kw">${escapeHtml(h.keyword)}</span>
+          <span class="vr-pill vr-cat-${getVrSpec(h.vr).category}">${h.vr}</span>
+        </button>
+      `
+      )
+      .join('');
+  };
+
+  vrSel.value = defaultVr;
+  renderSuggestions('');
+  update();
+
+  searchInp.addEventListener('input', () => renderSuggestions(searchInp.value));
+  listEl.addEventListener('click', (e) => {
+    const item = e.target.closest('.dict-item');
+    if (!item) return;
+    tagInp.value = item.dataset.tag;
+    if (allowsVr(item.dataset.vr)) vrSel.value = item.dataset.vr;
+    update();
+    valInp.focus();
+  });
+  tagInp.addEventListener('input', () => {
+    const parsed = parseTagString(tagInp.value);
+    if (parsed) {
+      const info = lookupTag(parsed.group, parsed.element);
+      if (info.keyword !== 'UnknownTag' && allowsVr(info.vr)) vrSel.value = info.vr;
+    }
+    update();
+  });
+  vrSel.addEventListener('change', update);
+  valInp.addEventListener('input', update);
+
+  return {
+    searchInp,
+    tagInp,
+    vrSel,
+    valInp,
+    update,
+    showError,
+    /** Parse the tag input; on failure shows the invalid-tag message, focuses the input and returns null. */
+    parseTag() {
+      const parsed = parseTagString(tagInp.value);
+      if (!parsed) {
+        showError(t('modalAddInvalidTag'));
+        tagInp.focus();
+      }
+      return parsed;
+    },
+    /** Show the read-only reason for a locked tag. */
+    showReadOnly(parsed, doc) {
+      showError(t(getReadOnlyTagMessage(tagHex(parsed.group, parsed.element), doc)));
+    },
+  };
 }

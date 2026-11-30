@@ -9,6 +9,7 @@
  */
 
 import { getVrSpec } from '../dicom/vrSpec.js';
+import { matchesTagQuery, tokenizeQuery } from '../dicom/tagQuery.js';
 import { icons, escapeHtml } from './icons.js';
 import { t } from '../i18n.js';
 import { INTERNAL_FILE_DRAG_MIME } from '../utils/uiHelpers.js';
@@ -88,8 +89,7 @@ export function buildCompareRows(docA, docB, { diffOnly = true, searchQuery = ''
   const mapB = flattenDoc(docB);
   const allKeys = Array.from(new Set([...mapA.keys(), ...mapB.keys()])).sort();
 
-  const q = (searchQuery || '').trim().toLowerCase();
-  const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+  const tokens = tokenizeQuery(searchQuery);
 
   let changed = 0;
   let onlyA = 0;
@@ -97,31 +97,7 @@ export function buildCompareRows(docA, docB, { diffOnly = true, searchQuery = ''
   const hiddenEqualKeys = new Set();
   const rows = [];
 
-  const matchesSearch = (a, b) => {
-    if (tokens.length === 0) return true;
-    const items = [a, b].filter(Boolean);
-    return items.some((it) => {
-      const tagHexStr = it.tag.replace(/[^0-9a-fA-F]/g, '').toLowerCase();
-      const hay = [
-        it.tag,
-        it.path,
-        it.keyword || '',
-        it.name || '',
-        it.vr || '',
-        !it.isBinary ? (it.value || '') : '',
-      ]
-        .join(' ')
-        .toLowerCase();
-      return tokens.every((tok) => {
-        if (hay.includes(tok)) return true;
-        if (/^[0-9a-f(),]+$/.test(tok)) {
-          const hexTok = tok.replace(/[^0-9a-f]/g, '');
-          if (hexTok && tagHexStr.includes(hexTok)) return true;
-        }
-        return false;
-      });
-    });
-  };
+  const matchesSearch = (a, b) => tokens.length === 0 || [a, b].some((it) => it && matchesTagQuery(it, tokens));
 
   const entryByKey = new Map();
   const includedKeys = new Set();

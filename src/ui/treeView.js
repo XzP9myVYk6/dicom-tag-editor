@@ -7,6 +7,7 @@ import { getVrSpec, NUMERIC_VRS } from '../dicom/vrSpec.js';
 import { computeVm } from '../dicom/parser.js';
 import { getPhiTagInfo } from '../dicom/phiSpec.js';
 import { canEditNodeValue, getReadOnlyTagMessage, isActivePhiNode } from '../dicom/documentSession.js';
+import { filterDocumentTree, isFiltering, matchesFilterMode, projectVisibleRows, tokenizeQuery } from '../dicom/tagQuery.js';
 import { copyTextToClipboard } from '../utils/uiHelpers.js';
 import { openPopupMenu, closePopupMenu } from './popupMenu.js';
 import { icons, escapeHtml } from './icons.js';
@@ -191,143 +192,29 @@ export class TreeView {
     }
   }
 
-  _matchesQuery(node, tokens) {
-    if (!tokens || tokens.length === 0) return true;
-    const tagLower = node.tag.toLowerCase();
-    const hay = [
-      node.formattedTag,
-      node.keyword || '',
-      node.name || '',
-      node.vr || '',
-      !node.isBinary && !node.isSequence ? (node.value || '') : '',
-    ]
-      .join(' ')
-      .toLowerCase();
-    return tokens.every((tok) => {
-      if (hay.includes(tok)) return true;
-      if (/^[0-9a-f(),]+$/.test(tok)) {
-        const hexTok = tok.replace(/[^0-9a-f]/g, '');
-        if (hexTok && tagLower.includes(hexTok)) return true;
-      }
-      return false;
-    });
-  }
-
   _matchesFilterMode(node, mode) {
-    switch (mode) {
-      case 'modified':
-        return node.status !== 'unchanged';
-      case 'invalid':
-        return node.status !== 'deleted' && node.validation && !node.validation.valid;
-      case 'phi':
-        return isActivePhiNode(node);
-      case 'sequence':
-        return node.isSequence;
-      case 'private':
-        return node.isPrivate;
-      case 'meta':
-        return node.isMeta;
-      default:
-        return true;
-    }
+    return matchesFilterMode(node, mode);
   }
 
   /**
    * Recursively filter nodes; keep parent SQ if any descendant matches.
    */
   _filterTree(nodes, tokens, mode) {
-    const out = [];
-    const hasQuery = tokens.length > 0;
-    for (const node of nodes || []) {
-      if (mode === 'phi' && node.status === 'deleted') continue;
-      const selfMatches = this._matchesQuery(node, tokens) && this._matchesFilterMode(node, mode);
-      if (node.isSequence) {
-        const filteredItems = [];
-        let descendantMatch = false;
-        for (let i = 0; i < (node.items || []).length; i++) {
-          const item = node.items[i];
-          const children = this._filterTree(item.children, tokens, mode);
-          if (children.length > 0) {
-            descendantMatch = true;
-            filteredItems.push({ item, index: i, children });
-          } else if (selfMatches && !hasQuery && (mode === 'all' || mode === 'sequence')) {
-            filteredItems.push({ item, index: i, children: [] });
-          }
-        }
-        if (selfMatches || descendantMatch) {
-          out.push({ node, filteredItems, forceExpand: Boolean((hasQuery || mode !== 'all') && descendantMatch) });
-        }
-      } else if (selfMatches) {
-        out.push({ node, filteredItems: null, forceExpand: false });
-      }
-    }
-    return out;
+    return filterDocumentTree(nodes, { tokens, mode });
+  }
+
+  _isFiltering() {
+    return isFiltering({ tokens: tokenizeQuery(this.store.searchQuery), mode: this.store.filterMode });
   }
 
   _buildVisibleRows() {
-    const doc = this.store.doc;
-    if (!doc) return [];
-
-    const q = this.store.searchQuery.trim().toLowerCase();
-    const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
-    const mode = this.store.filterMode;
-    const filtering = Boolean(tokens.length > 0 || mode !== 'all');
-    const rows = [];
-    const expanded = (id, hasChildren, autoExpand) => hasChildren && (
-      (filtering ? this.filterExpansion.get(id) : undefined) ?? (autoExpand || this.store.expandedIds.has(id))
-    );
-
-    const pushNodes = (entries, depth, parentId) => {
-      for (const { node, filteredItems, forceExpand } of entries) {
-        const hasChildren = Boolean(filteredItems?.length);
-        const isExpanded = expanded(node.id, hasChildren, forceExpand);
-        rows.push({ kind: 'tag', id: node.id, node, depth, parentId, hasChildren, isExpanded });
-        if (isExpanded) {
-          for (const { item, index, children } of filteredItems) {
-            const itemHasChildren = children.length > 0;
-            const itemExpanded = expanded(item.id, itemHasChildren, forceExpand);
-            rows.push({
-              kind: 'item',
-              id: item.id,
-              item,
-              parentSeq: node,
-              itemIndex: index,
-              childCount: (item.children || []).length,
-              depth: depth + 1,
-              parentId: node.id,
-              hasChildren: itemHasChildren,
-              isExpanded: itemExpanded,
-            });
-            if (itemExpanded) {
-              pushNodes(children, depth + 2, item.id);
-            }
-          }
-        }
-      }
-    };
-
-    const metaEntries = this._filterTree(doc.metaNodes, tokens, mode);
-    const mainEntries = this._filterTree(doc.datasetNodes, tokens, mode);
-
-    if (doc.hasPart10Header && (metaEntries.length > 0 || (!q && (mode === 'all' || mode === 'meta')))) {
-      pushSection('meta', t('sectionMeta'), metaEntries);
-    }
-
-    if (mainEntries.length > 0 || (!q && mode !== 'meta')) {
-      pushSection('main', t('sectionMain'), mainEntries);
-    }
-
-    return rows;
-
-    function pushSection(sectionType, label, entries) {
-      const id = `__${sectionType}__`;
-      const hasChildren = entries.length > 0;
-      const isExpanded = expanded(id, hasChildren, filtering);
-      rows.push({
-        kind: 'section', id, label, count: entries.length, depth: 0, hasChildren, isExpanded, sectionType,
-      });
-      if (isExpanded) pushNodes(entries, 1, id);
-    }
+    return projectVisibleRows(this.store.doc, {
+      query: this.store.searchQuery,
+      mode: this.store.filterMode,
+      expandedIds: this.store.expandedIds,
+      filterExpansion: this.filterExpansion,
+      sectionLabels: { meta: t('sectionMeta'), main: t('sectionMain') },
+    });
   }
 
   _computeIndent(depth) {
@@ -390,7 +277,7 @@ export class TreeView {
    * @returns {boolean}
    */
   tryPatchEditedNode(nodeId) {
-    if (!nodeId || this.inlineEditId || this.store.filterMode !== 'all' || this.store.searchQuery.trim()) {
+    if (!nodeId || this.inlineEditId || this._isFiltering()) {
       return false;
     }
     const editedRowEl = this._getRowElement(nodeId);
@@ -626,7 +513,7 @@ export class TreeView {
 
   _toggleRow(row) {
     if (!row?.hasChildren) return;
-    if (this.store.searchQuery.trim() || this.store.filterMode !== 'all') {
+    if (this._isFiltering()) {
       this.filterExpansion.set(row.id, !row.isExpanded);
       this.render();
     } else {
