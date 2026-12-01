@@ -88,6 +88,7 @@ All parsing, editing, VR validation, multi-file comparison, anonymization, pixel
 - `src/ui/` — Vanilla ES module UI views (`treeView.js`, `inspector.js`, `pixelPanel.js`, `srView.js`, `rawView.js`, `compareView.js`, `fileTabs.js`, `fileList.js`, `modals.js`, `popupMenu.js`).
 - `src/utils/` — Shared UI helpers (`uiHelpers.js`) and ZIP archive writer (`zipWriter.js`).
 - `src/main.js`, `src/i18n.js`, `src/styles.css`, `sw.js` — App bootstrap, EN/KO localization, dual-style CSS, and offline PWA Service Worker.
+- `index.html`, `ko/index.html`, `scripts/build-pages.mjs` — Static English (`/`) and Korean (`/ko/`) landing pages with bidirectional `hreflang` and localized metadata/JSON-LD, kept in sync by `node scripts/build-pages.mjs`.
 - `tests/` — Node.js `node:test` suites covering DICOM core, regressions, anonymizer, tag query/projection, pixel viewport session, workspace controller, file I/O, UI/store state, and PWA/docs/architecture guards.
 
 ---
@@ -111,7 +112,7 @@ No build step is required.
 
 ## Deployment (GitHub Pages)
 
-1. Push to the `main` branch — `.github/workflows/deploy.yml` runs the Node 22 regression test suite, applies commit-hash cache busting across `index.html`, `src/`, and `sw.js`, updates `sitemap.xml` and `index.html` JSON-LD `dateModified`, and deploys to GitHub Pages.
+1. Push to the `main` branch — `.github/workflows/deploy.yml` verifies `index.html` and `ko/index.html` via `node scripts/build-pages.mjs --check`, runs the Node 22 regression test suite, applies commit-hash cache busting across `index.html`, `ko/index.html`, `src/`, and `sw.js`, updates `sitemap.xml` and JSON-LD `dateModified`, and deploys to GitHub Pages.
 2. In your repository **Settings → Pages → Build and deployment → Source**, select **GitHub Actions**.
 3. To use a custom domain (e.g., `dcm.tyty.uk`), configure a DNS `CNAME` record pointing to `<username>.github.io` and set the domain under **Settings → Pages → Custom domain**.
 

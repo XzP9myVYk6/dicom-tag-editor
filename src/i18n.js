@@ -1,6 +1,7 @@
 /**
  * Lightweight Korean / English internationalization (i18n) module.
- * Persists user preference in localStorage and defaults to browser language.
+ * Persists user preference in localStorage; otherwise defaults to the page's <html lang> (for /ko/)
+ * and then the browser language.
  */
 
 const STORAGE_KEY = 'dcm_editor_lang';
@@ -47,6 +48,7 @@ const MESSAGES = {
     changeDel: '삭제 {n}',
 
     // Welcome
+    welcomeKicker: '무료 온라인 DICOM 태그 편집기 · DICOM Tag Editor',
     welcomeTitle: 'DICOM 파일을 여기에 드래그 앤 드롭하세요',
     welcomeDesc: '모든 파싱·편집·저장은 <strong>내 브라우저 안에서 100% 로컬로 처리</strong>되며,<br/>외부 서버로 의료 영상이나 환자 정보가 전송되지 않습니다.',
     welcomeBtnOpen: 'DICOM 파일 열기 (.dcm)',
@@ -568,6 +570,7 @@ const MESSAGES = {
     changeDel: 'Del {n}',
 
     // Welcome
+    welcomeKicker: 'Free Online DICOM Tag Editor',
     welcomeTitle: 'Drag & drop a DICOM file here',
     welcomeDesc: 'All parsing, editing, and saving run <strong>100% locally in your browser</strong>.<br/>No medical images or patient data ever leave your machine.',
     welcomeBtnOpen: 'Open DICOM File (.dcm)',
@@ -1093,6 +1096,10 @@ let currentLang = (() => {
   } catch {
     // ignore
   }
+  // A localized page URL (e.g. /ko/) declares its language on <html lang>; honour it so crawlers
+  // and first-time visitors render the language that URL is indexed under.
+  const pageLang = (typeof document !== 'undefined' && document.documentElement?.getAttribute('lang')) || '';
+  if (pageLang.toLowerCase().startsWith('ko')) return 'ko';
   const nav = (typeof navigator !== 'undefined' && navigator.language) || 'ko';
   return nav.toLowerCase().startsWith('ko') ? 'ko' : 'en';
 })();

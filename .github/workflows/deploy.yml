@@ -26,6 +26,9 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Verify generated localized pages
+        run: node scripts/build-pages.mjs --check
+
       - name: Run regression tests
         run: node --test tests/*.test.mjs
 
@@ -36,19 +39,18 @@ jobs:
         run: |
           mkdir -p _site
           cp index.html manifest.webmanifest sw.js robots.txt sitemap.xml og-image.png _site/
-          cp -r src icons _site/
+          cp -r src icons ko _site/
           if [ -f CNAME ]; then cp CNAME _site/; fi
           VER="${GITHUB_SHA::8}"
           python3 - "$VER" <<'EOF'
           import datetime, pathlib, re, sys
           ver = sys.argv[1]
           today = datetime.date.today().isoformat()
-          idx = pathlib.Path("_site/index.html")
-          html = idx.read_text(encoding="utf-8")
-          html = html.replace('./src/styles.css', f'./src/styles.css?v={ver}')
-          html = html.replace('./src/main.js', f'./src/main.js?v={ver}')
-          html = re.sub(r'("dateModified"\s*:\s*")[^"]+(")', rf'\g<1>{today}\2', html)
-          idx.write_text(html, encoding="utf-8")
+          for idx in (pathlib.Path("_site/index.html"), pathlib.Path("_site/ko/index.html")):
+              html = idx.read_text(encoding="utf-8")
+              html = re.sub(r'(\.\.?/src/(?:styles\.css|main\.js))', rf'\1?v={ver}', html)
+              html = re.sub(r'("dateModified"\s*:\s*")[^"]+(")', rf'\g<1>{today}\2', html)
+              idx.write_text(html, encoding="utf-8")
           for js in pathlib.Path("_site/src").rglob("*.js"):
               txt = js.read_text(encoding="utf-8")
               txt = re.sub(r"""(from\s+['"])(\.[^'"]+\.js)(['"])""", rf"\1\2?v={ver}\3", txt)

@@ -17,7 +17,7 @@ import { SrView } from './ui/srView.js';
 import { ModalManager } from './ui/modals.js';
 import { openPopupMenu, closePopupMenu } from './ui/popupMenu.js';
 import { icons, escapeHtml } from './ui/icons.js';
-import { t, getLang } from './i18n.js';
+import { t, getLang, setLang } from './i18n.js';
 
 const store = new AppStore();
 
@@ -217,8 +217,29 @@ function applyLanguage() {
     if (val !== key) el.title = val;
   });
 
+  updateLangAltLink();
   updatePwaWelcomeBar();
 }
+
+// Localized page URLs: `/` is English (x-default) and `/ko/` is Korean. The footer link always points
+// at the URL of the *other* language and stores that choice before navigating, so a saved preference
+// never contradicts the page the visitor explicitly picked.
+const APP_ROOT_URL = new URL('../', import.meta.url);
+const LANG_PAGE_URLS = { en: APP_ROOT_URL.href, ko: new URL('ko/', APP_ROOT_URL).href };
+const langAltLink = document.getElementById('lang-alt-link');
+
+function updateLangAltLink() {
+  if (!langAltLink) return;
+  const target = getLang() === 'ko' ? 'en' : 'ko';
+  langAltLink.href = LANG_PAGE_URLS[target];
+  langAltLink.hreflang = target;
+  langAltLink.lang = target;
+  langAltLink.textContent = target === 'ko' ? '한국어' : 'English';
+}
+
+langAltLink?.addEventListener('click', () => {
+  setLang(langAltLink.hreflang === 'ko' ? 'ko' : 'en');
+});
 
 // Instantiate UI controllers
 function openAddTagForItem(item, parentSeq, section) {
@@ -850,7 +871,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 
   window.addEventListener('load', () => {
     navigator.serviceWorker
-      .register('./sw.js', { scope: './', updateViaCache: 'none' })
+      .register(new URL('sw.js', APP_ROOT_URL), { scope: APP_ROOT_URL.pathname, updateViaCache: 'none' })
       .then((reg) => {
         const watchInstalling = () => {
           const installing = reg.installing;

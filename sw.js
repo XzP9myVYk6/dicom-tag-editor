@@ -11,6 +11,8 @@ const CACHE_NAME = `${CACHE_PREFIX}${CACHE_VERSION}`;
 const PRECACHE_URLS = [
   './',
   './index.html',
+  './ko/',
+  './ko/index.html',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png',
@@ -160,7 +162,10 @@ self.addEventListener('fetch', (event) => {
       const loose = await caches.match(request, { ignoreSearch: true });
       if (loose) return loose;
       if (request.mode === 'navigate') {
-        const shell = (await caches.match('./index.html')) || (await caches.match('./'));
+        const isKoPath = url.pathname === '/ko' || url.pathname.startsWith('/ko/');
+        const shell = isKoPath
+          ? (await caches.match('./ko/index.html')) || (await caches.match('./ko/')) || (await caches.match('./index.html')) || (await caches.match('./'))
+          : (await caches.match('./index.html')) || (await caches.match('./'));
         if (shell) return shell;
       }
       return new Response('Offline', { status: 503, statusText: 'Offline' });

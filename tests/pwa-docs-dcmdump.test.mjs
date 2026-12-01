@@ -8,6 +8,7 @@ import { parseDicomBuffer } from '../src/dicom/parser.js';
 import { runDicomQaCheck } from '../src/dicom/qaChecker.js';
 import { generateSampleDicomBuffer } from '../src/dicom/sampleGenerator.js';
 import { extractSrDocument, formatSrMarkdown, isSrDocument } from '../src/dicom/srParser.js';
+import { buildPages, renderPage, PAGES } from '../scripts/build-pages.mjs';
 
 const ROOT = new URL('../', import.meta.url);
 
@@ -866,4 +867,138 @@ test('runDicomQaCheck handles clean sample, missing required tags, raw/DICOMDIR/
   phiSeqDoc.datasetNodes.find((n) => n.id === 'seq_phi_active').status = 'deleted';
   const afterDeleteQa = runDicomQaCheck(phiSeqDoc);
   assert.equal(afterDeleteQa.phiCount, 3);
+});
+
+test('localized static pages (index.html and ko/index.html) stay fresh, idempotent, and SEO-consistent with sitemap and CI', () => {
+  const generated = buildPages(ROOT);
+  const enHtml = readFileSync(new URL('index.html', ROOT), 'utf8');
+  const koHtml = readFileSync(new URL('ko/index.html', ROOT), 'utf8');
+
+  // Committed files match generator output and re-rendering is idempotent
+  assert.equal(enHtml, generated['index.html'], 'index.html is stale; run `node scripts/build-pages.mjs`');
+  assert.equal(koHtml, generated['ko/index.html'], 'ko/index.html is stale; run `node scripts/build-pages.mjs`');
+  assert.equal(renderPage(enHtml, 'en'), enHtml, 'renderPage(en) must be idempotent');
+  assert.equal(renderPage(enHtml, 'ko'), koHtml, 'renderPage(ko) must be reproducible from English index.html');
+  assert.equal(renderPage(koHtml, 'en'), enHtml, 'renderPage(en) must be reproducible from ko/index.html');
+
+  // Root (English) static SEO invariants
+  assert.match(enHtml, /<html lang="en"(?:\s|>)/);
+  assert.match(enHtml, /<link rel="canonical" href="https:\/\/dcm\.tyty\.uk\/" \/>/);
+  assert.match(enHtml, /<link rel="alternate" hreflang="en" href="https:\/\/dcm\.tyty\.uk\/" \/>/);
+  assert.match(enHtml, /<link rel="alternate" hreflang="ko" href="https:\/\/dcm\.tyty\.uk\/ko\/" \/>/);
+  assert.match(enHtml, /<link rel="alternate" hreflang="x-default" href="https:\/\/dcm\.tyty\.uk\/" \/>/);
+  assert.match(enHtml, /<meta property="og:locale" content="en_US" \/>/);
+  assert.match(enHtml, /<meta property="og:url" content="https:\/\/dcm\.tyty\.uk\/" \/>/);
+  assert.match(enHtml, /<h1><span class="welcome-kicker"[^>]*>Free Online DICOM Tag Editor<\/span>/);
+  assert.match(enHtml, /<link rel="manifest" href="\.\/manifest\.webmanifest" \/>/);
+  assert.match(enHtml, /<link rel="stylesheet" href="\.\/src\/styles\.css" \/>/);
+  assert.match(enHtml, /<script type="module" src="\.\/src\/main\.js"><\/script>/);
+  assert.match(enHtml, /<a class="lang-alt-link" id="lang-alt-link" href="\.\/ko\/" hreflang="ko" lang="ko">한국어<\/a>/);
+
+  // No leaked Korean UI copy in static English page (only decorative PN mock and the ko switcher link)
+  const enWithoutAllowedHangul = enHtml
+    .replaceAll('BRAIN^PHANTOM=뇌^팬텀', '')
+    .replaceAll('>한국어</a>', '></a>');
+  assert.equal(/[가-힣]/.test(enWithoutAllowedHangul), false, 'index.html should not contain untranslated Hangul');
+
+  // Korean (/ko/) static SEO invariants
+  assert.match(koHtml, /<html lang="ko"(?:\s|>)/);
+  assert.match(koHtml, /<link rel="canonical" href="https:\/\/dcm\.tyty\.uk\/ko\/" \/>/);
+  assert.match(koHtml, /<link rel="alternate" hreflang="en" href="https:\/\/dcm\.tyty\.uk\/" \/>/);
+  assert.match(koHtml, /<link rel="alternate" hreflang="ko" href="https:\/\/dcm\.tyty\.uk\/ko\/" \/>/);
+  assert.match(koHtml, /<link rel="alternate" hreflang="x-default" href="https:\/\/dcm\.tyty\.uk\/" \/>/);
+  assert.match(koHtml, /<meta property="og:locale" content="ko_KR" \/>/);
+  assert.match(koHtml, /<meta property="og:url" content="https:\/\/dcm\.tyty\.uk\/ko\/" \/>/);
+  assert.match(koHtml, /<h1><span class="welcome-kicker"[^>]*>무료 온라인 DICOM 태그 편집기/);
+  assert.match(koHtml, /<link rel="manifest" href="\.\.\/manifest\.webmanifest" \/>/);
+  assert.match(koHtml, /<link rel="stylesheet" href="\.\.\/src\/styles\.css" \/>/);
+  assert.match(koHtml, /<script type="module" src="\.\.\/src\/main\.js"><\/script>/);
+  assert.match(koHtml, /<a class="lang-alt-link" id="lang-alt-link" href="\.\.\/" hreflang="en" lang="en">English<\/a>/);
+
+  // JSON-LD stays valid and localized per page
+  const parseLd = (html) => JSON.parse(html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/)[1]);
+  const enLd = parseLd(enHtml);
+  const koLd = parseLd(koHtml);
+  const enApp = enLd['@graph'].find((n) => n['@type'] === 'WebApplication');
+  const koApp = koLd['@graph'].find((n) => n['@type'] === 'WebApplication');
+  assert.equal(enApp.url, PAGES.en.url);
+  assert.equal(enApp.inLanguage, 'en');
+  assert.equal(koApp.url, PAGES.ko.url);
+  assert.equal(koApp.inLanguage, 'ko');
+  assert.equal(enApp.dateModified, koApp.dateModified);
+
+  const enFaq = enLd['@graph'].find((n) => n['@type'] === 'FAQPage');
+  const koFaq = koLd['@graph'].find((n) => n['@type'] === 'FAQPage');
+  assert.equal(enFaq.mainEntity.length, 5);
+  assert.equal(koFaq.mainEntity.length, 5);
+  assert.equal(/[가-힣]/.test(JSON.stringify(enFaq)), false);
+  assert.equal(/[가-힣]/.test(JSON.stringify(koFaq)), true);
+
+  // sitemap.xml covers both URLs with bidirectional xhtml:link alternates and matching lastmod
+  const sitemap = readFileSync(new URL('sitemap.xml', ROOT), 'utf8');
+  assert.match(sitemap, /xmlns:xhtml="http:\/\/www\.w3\.org\/1999\/xhtml"/);
+  assert.match(sitemap, /<loc>https:\/\/dcm\.tyty\.uk\/<\/loc>/);
+  assert.match(sitemap, /<loc>https:\/\/dcm\.tyty\.uk\/ko\/<\/loc>/);
+  assert.equal((sitemap.match(/hreflang="ko"/g) || []).length, 2);
+  assert.equal((sitemap.match(/hreflang="en"/g) || []).length, 2);
+  assert.equal((sitemap.match(/hreflang="x-default"/g) || []).length, 2);
+  const lastmods = Array.from(sitemap.matchAll(/<lastmod>([^<]+)<\/lastmod>/g), (m) => m[1]);
+  assert.equal(lastmods.length, 2);
+  for (const lm of lastmods) assert.equal(lm, enApp.dateModified);
+
+  // deploy.yml verifies generated pages, copies ko/, and cache-busts both index.html and ko/index.html
+  const deployYml = readFileSync(new URL('.github/workflows/deploy.yml', ROOT), 'utf8');
+  assert.match(deployYml, /node scripts\/build-pages\.mjs --check/);
+  assert.match(deployYml, /cp -r src icons ko _site\//);
+  assert.match(deployYml, /_site\/ko\/index\.html/);
+});
+
+test('service worker precaches /ko/ shell and falls back to cached Korean shell when offline', async () => {
+  const harness = createSwHarness({
+    cacheVersion: 'abc12345',
+    fetchImpl: async (url, _init, makeResponse) => makeResponse(`fresh:${url}`, { status: 200, type: 'basic' }),
+  });
+
+  let installed;
+  harness.events.get('install')({ waitUntil: (p) => { installed = p; } });
+  await installed;
+
+  const cache = harness.cacheStores.get('dcm-editor-abc12345');
+  assert.ok(cache.has(`${harness.origin}/ko/`), 'SW must precache ./ko/');
+  assert.ok(cache.has(`${harness.origin}/ko/index.html`), 'SW must precache ./ko/index.html');
+
+  // Offline navigation under /ko/ should resolve to the cached Korean shell
+  const offlineHarness = createSwHarness({ cacheVersion: 'abc12345' });
+  const offlineCache = new Map();
+  offlineHarness.cacheStores.set('dcm-editor-abc12345', offlineCache);
+  offlineCache.set(`${offlineHarness.origin}/index.html`, offlineHarness.makeResponse('en-shell'));
+  offlineCache.set(`${offlineHarness.origin}/ko/index.html`, offlineHarness.makeResponse('ko-shell'));
+
+  const koRes = await offlineHarness.dispatchFetch(`${offlineHarness.origin}/ko/?utm_source=test`, { mode: 'navigate' });
+  assert.equal(koRes.status, 200);
+  assert.equal(await koRes.text(), 'ko-shell');
+
+  const enRes = await offlineHarness.dispatchFetch(`${offlineHarness.origin}/?utm_source=test`, { mode: 'navigate' });
+  assert.equal(enRes.status, 200);
+  assert.equal(await enRes.text(), 'en-shell');
+});
+
+test('i18n initial language honours <html lang="ko"> for crawlers/first-time /ko/ visitors while respecting saved preference', () => {
+  const source = readFileSync(new URL('src/i18n.js', ROOT), 'utf8').replace(/^export /gm, '');
+  const evalLang = ({ saved = null, htmlLang = 'en', navLang = 'en-US' }) =>
+    runInNewContext(`${source}\ngetLang()`, {
+      localStorage: { getItem: () => saved, setItem() {} },
+      document: { documentElement: { getAttribute: (name) => (name === 'lang' ? htmlLang : null), lang: htmlLang } },
+      navigator: { language: navLang },
+    });
+
+  // Crawler / English browser on / → English
+  assert.equal(evalLang({ htmlLang: 'en', navLang: 'en-US' }), 'en');
+  // Crawler / English browser on /ko/ → Korean
+  assert.equal(evalLang({ htmlLang: 'ko', navLang: 'en-US' }), 'ko');
+  // First-time Korean browser on / → Korean
+  assert.equal(evalLang({ htmlLang: 'en', navLang: 'ko-KR' }), 'ko');
+  // Explicit saved preference always wins
+  assert.equal(evalLang({ saved: 'en', htmlLang: 'ko', navLang: 'ko-KR' }), 'en');
+  assert.equal(evalLang({ saved: 'ko', htmlLang: 'en', navLang: 'en-US' }), 'ko');
 });
