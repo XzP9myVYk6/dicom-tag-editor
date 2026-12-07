@@ -239,11 +239,6 @@ code {
   font-weight: 700;
 }
 
-.brand-sub {
-  font-size: 10.5px;
-  color: var(--text-muted);
-}
-
 .file-name {
   display: inline-flex;
   align-items: center;
@@ -4420,10 +4415,6 @@ kbd {
   letter-spacing: 0.02em;
 }
 
-:root[data-ui="raw"] .brand-sub {
-  display: none;
-}
-
 :root[data-ui="raw"] .toolbar-sep {
   height: 14px;
   background: var(--border-strong);
@@ -5092,7 +5083,6 @@ kbd {
     gap: 6px;
   }
 
-  .brand-sub,
   .toolbar-sep,
   #btn-files,
   .filelist-hide-btn {

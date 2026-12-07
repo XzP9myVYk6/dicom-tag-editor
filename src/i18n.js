@@ -9,7 +9,6 @@ const STORAGE_KEY = 'dcm_editor_lang';
 const MESSAGES = {
   ko: {
     // Topbar
-    brandSub: '100% Local · 서버 전송 없음',
     btnOpen: '열기',
     btnOpenTitle: '로컬 DICOM 파일 열기 (Ctrl+O)',
     btnUndoTitle: '실행 취소 (Ctrl+Z)',
@@ -531,7 +530,6 @@ const MESSAGES = {
 
   en: {
     // Topbar
-    brandSub: '100% Local · Zero Upload',
     btnOpen: 'Open',
     btnOpenTitle: 'Open local DICOM file (Ctrl+O)',
     btnUndoTitle: 'Undo (Ctrl+Z)',
