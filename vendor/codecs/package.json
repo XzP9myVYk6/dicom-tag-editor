@@ -1,0 +1,4 @@
+{
+  "type": "commonjs",
+  "description": "Vendored Emscripten builds are CommonJS/UMD; browsers load them as classic scripts."
+}

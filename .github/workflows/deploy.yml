@@ -40,6 +40,7 @@ jobs:
           mkdir -p _site
           cp index.html manifest.webmanifest sw.js robots.txt sitemap.xml og-image.png _site/
           cp -r src icons ko _site/
+          cp -r vendor _site/
           if [ -f CNAME ]; then cp CNAME _site/; fi
           VER="${GITHUB_SHA::8}"
           python3 - "$VER" <<'EOF'

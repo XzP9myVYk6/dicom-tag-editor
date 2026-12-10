@@ -6,13 +6,13 @@
  *  - RLE Lossless (1.2.840.10008.1.2.5)
  *  - JPEG Lossless Process 14 / First-Order Prediction (1.2.840.10008.1.2.4.57 / .70) via pure JS decoder
  *  - JPEG Baseline / Extended (1.2.840.10008.1.2.4.50 / .51) via browser native decoder
+ *  - JPEG 2000 (.90 / .91), JPEG-LS (.80 / .81) and HTJ2K (.201 / .202 / .203) via lazy-loaded
+ *    WASM decoders (see wasmCodecs.js)
  *  - Multi-frame stepping, Rescale Slope/Intercept, interactive Window/Level & Invert
- *
- * Designed as an isolated module so WASM decoders (JPEG2000, JPEG-LS, HTJ2K)
- * can be plugged in later without touching the tag editor core.
  */
 
 import { decodeJpegLossless } from './jpegLossless.js';
+import { decodeWasmFrame, hasWasmDecoder } from './wasmCodecs.js';
 import { basicOffsetFrameStarts } from './encapsulation.js';
 import { checkedPixelCount, MAX_FRAME_PIXELS } from './pixelGeometry.js';
 import { t } from '../i18n.js';
@@ -624,7 +624,44 @@ export async function decodePixelFrame(meta, frameIndex = 0) {
       }
     }
 
-    // Other codecs (JPEG2000, JPEG-LS, HTJ2K)
+    // JPEG 2000 / JPEG-LS / HTJ2K via lazy-loaded WASM decoders
+    if (hasWasmDecoder(meta.codec)) {
+      try {
+        const decoded = await decodeWasmFrame(meta.codec, frag);
+        checkedPixelCount(decoded.height, decoded.width);
+        const bitsAllocated = decoded.bitsPerSample > 8 ? 16 : 8;
+        const bitsStored = Math.min(bitsAllocated, decoded.bitsPerSample);
+        // J2K/HTJ2K decoders undo the reversible/irreversible component transform, so YBR_RCT and
+        // YBR_ICT frames come out as RGB (PS3.5 8.2.4).
+        const photometric = decoded.componentCount === 3 && /^YBR_(RCT|ICT)$/.test(meta.photometric)
+          ? 'RGB' : meta.photometric;
+        const result = decodeUncompressedBytes(decoded.data, {
+          ...meta,
+          rows: decoded.height,
+          cols: decoded.width,
+          samplesPerPixel: decoded.componentCount,
+          photometric,
+          bitsAllocated,
+          bitsStored,
+          highBit: bitsStored - 1,
+          pixelRepresentation: decoded.isSigned === null ? meta.pixelRepresentation : Number(decoded.isSigned),
+          littleEndian: true,
+          planarConfig: decoded.planarConfig,
+        }, 0);
+        if (result.kind !== 'unsupported') {
+          result.overlays = extractOverlayPlanesForFrame(meta, frameIndex, decoded.data, true, bitsAllocated);
+        }
+        return result;
+      } catch {
+        return {
+          kind: 'unsupported',
+          reason: t('pixelErrWasm', { ts: meta.transferSyntaxName }),
+          codec: meta.codec,
+        };
+      }
+    }
+
+    // Other codecs
     return {
       kind: 'unsupported',
       reason: t('pixelErrCodec', { ts: meta.transferSyntaxName }),

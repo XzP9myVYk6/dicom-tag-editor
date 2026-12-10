@@ -3,6 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <!-- Zero-upload guarantee: the page may only talk to its own origin (no third-party requests). -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-u9nmO0X9W7/6ZV7Uh0PPudjmiK3zkWeo4pcGZAtGCJI='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'" />
   <title>DICOM 태그 편집기 (DICOM Tag Editor) — 무료 온라인 DICOM 뷰어 · 헤더 수정 · 비교</title>
   <meta name="application-name" content="DICOM Tag Editor" />
   <meta name="description" content="서버 업로드 없이 브라우저에서 100% 로컬로 동작하는 무료 온라인 DICOM 태그 편집기. DICOM 헤더·메타데이터 조회/수정(PS3.6·MPPS 5,000+ 태그), 두 .dcm 파일 나란히 비교, VR 검증, 개인정보 익명화, dcmdump/JSON 내보내기, 원본 바이트 보존 저장을 지원합니다." />
@@ -131,15 +133,12 @@
   </script>
 
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2318181b' stroke='%2352525b' stroke-width='1.5'/%3E%3Cpath d='M8 10h6a6 6 0 0 1 0 12H8V10Zm3 3v6h3a3 3 0 0 0 0-6h-3Z' fill='%23f4f4f5'/%3E%3Ccircle cx='23' cy='21' r='2.3' fill='%23a1a1aa'/%3E%3C/svg%3E" />
-  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css" />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" />
+  <link rel="stylesheet" href="../vendor/fonts/fonts.css" />
   <script>
     try {
       const t = localStorage.getItem('dcm_editor_theme');
       if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t);
+      else if (matchMedia('(prefers-color-scheme: light)').matches) document.documentElement.setAttribute('data-theme', 'light');
       const u = localStorage.getItem('dcm_editor_ui');
       if (u === 'modern' || u === 'raw') document.documentElement.setAttribute('data-ui', u);
     } catch {}
@@ -455,7 +454,7 @@
       </section>
 
       <!-- Resizer Handle -->
-      <div class="pane-resizer" id="pane-resizer" title="Resize panels"></div>
+      <div class="pane-resizer" id="pane-resizer" role="separator" aria-orientation="vertical" tabindex="0" aria-valuemin="300" aria-valuemax="640" data-i18n-title="paneResizeTitle" title="패널 크기 조절 (드래그 또는 ←/→ 키, 더블클릭: 기본값)"></div>
 
       <!-- Right Sidebar: Tag Inspector + Collapsible Pixel Preview -->
       <aside class="side-pane" id="side-pane">

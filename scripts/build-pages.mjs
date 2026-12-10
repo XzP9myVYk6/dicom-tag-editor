@@ -185,7 +185,7 @@ function renderPageWithCurrentLang(template, page) {
   );
 
   // Same-origin asset paths are relative to the page directory.
-  html = html.replace(/(\s(?:href|src)=")(?:\.\.?\/)(?=src\/|icons\/|manifest\.webmanifest)/g, `$1${page.assetPrefix}`);
+  html = html.replace(/(\s(?:href|src)=")(?:\.\.?\/)(?=src\/|icons\/|vendor\/|manifest\.webmanifest)/g, `$1${page.assetPrefix}`);
 
   // Crawlable link to the other language page (main.js keeps it in sync at runtime).
   const altHref = page.altLink.lang === 'en' ? page.assetPrefix : `${page.assetPrefix}ko/`;

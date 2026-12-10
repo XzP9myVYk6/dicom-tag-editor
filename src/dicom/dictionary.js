@@ -58,6 +58,10 @@ export const TRANSFER_SYNTAXES = {
     name: 'High-Throughput JPEG 2000 (Lossless Only)',
     explicit: true, littleEndian: true, compressed: true, codec: 'htj2k',
   },
+  '1.2.840.10008.1.2.4.202': {
+    name: 'High-Throughput JPEG 2000 with RPCL Options (Lossless Only)',
+    explicit: true, littleEndian: true, compressed: true, codec: 'htj2k',
+  },
   '1.2.840.10008.1.2.4.203': {
     name: 'High-Throughput JPEG 2000',
     explicit: true, littleEndian: true, compressed: true, codec: 'htj2k',
