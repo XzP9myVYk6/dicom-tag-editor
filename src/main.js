@@ -255,7 +255,7 @@ function jumpToNode(id) {
   store.setViewMode('tree');
   store.setSearchQuery('');
   store.setFilterMode('all');
-  store.expandAll();
+  store.revealNode(id);
   store.selectNode(id);
   store.setMobileTab('tree');
   treeView.scrollToNode(id);
@@ -533,6 +533,8 @@ store.subscribe((reason) => {
   }
   if (reason === 'uiStyle') {
     applyUiStyle();
+    // Row heights differ between Modern and Raw styles; re-measure the virtual tree window.
+    if (store.doc && store.viewMode === 'tree') treeView.render('style');
     return;
   }
   if (reason === 'selection') {
@@ -720,27 +722,73 @@ window.addEventListener('keydown', (e) => {
   });
 });
 
-// Resizer between tree pane and side pane
-resizer.addEventListener('mousedown', (e) => {
+// Resizer between tree pane and side pane (mouse, touch/pen, and keyboard; width persists)
+const SIDE_WIDTH_KEY = 'dcm_editor_side_width';
+const SIDE_MIN_WIDTH = 300;
+const SIDE_MAX_WIDTH = 640;
+
+function setSideWidth(width, persist = false) {
+  const next = Math.round(Math.max(SIDE_MIN_WIDTH, Math.min(SIDE_MAX_WIDTH, width)));
+  sidePane.style.width = `${next}px`;
+  resizer.setAttribute('aria-valuenow', String(next));
+  if (persist) {
+    try {
+      localStorage.setItem(SIDE_WIDTH_KEY, String(next));
+    } catch {
+      // ignore
+    }
+  }
+}
+
+try {
+  const savedSide = Number(localStorage.getItem(SIDE_WIDTH_KEY));
+  if (savedSide > 0) setSideWidth(savedSide);
+} catch {
+  // ignore
+}
+
+resizer.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
   e.preventDefault();
+  resizer.setPointerCapture?.(e.pointerId);
   resizer.classList.add('active');
   const startX = e.clientX;
   const startWidth = sidePane.getBoundingClientRect().width;
-
-  const onMove = (ev) => {
-    const delta = startX - ev.clientX;
-    const next = Math.max(300, Math.min(640, startWidth + delta));
-    sidePane.style.width = `${next}px`;
-  };
+  const onMove = (ev) => setSideWidth(startWidth + startX - ev.clientX);
   const onUp = () => {
     resizer.classList.remove('active');
-    window.removeEventListener('mousemove', onMove);
-    window.removeEventListener('mouseup', onUp);
-    window.removeEventListener('blur', onUp);
+    resizer.removeEventListener('pointermove', onMove);
+    resizer.removeEventListener('pointerup', onUp);
+    resizer.removeEventListener('pointercancel', onUp);
+    setSideWidth(sidePane.getBoundingClientRect().width, true);
   };
-  window.addEventListener('mousemove', onMove);
-  window.addEventListener('mouseup', onUp);
-  window.addEventListener('blur', onUp);
+  resizer.addEventListener('pointermove', onMove);
+  resizer.addEventListener('pointerup', onUp);
+  resizer.addEventListener('pointercancel', onUp);
+});
+
+resizer.addEventListener('keydown', (e) => {
+  const width = sidePane.getBoundingClientRect().width;
+  const step = e.shiftKey ? 64 : 16;
+  const next = {
+    ArrowLeft: width + step,
+    ArrowRight: width - step,
+    Home: SIDE_MAX_WIDTH,
+    End: SIDE_MIN_WIDTH,
+  }[e.key];
+  if (next === undefined) return;
+  e.preventDefault();
+  setSideWidth(next, true);
+});
+
+resizer.addEventListener('dblclick', () => {
+  sidePane.style.width = '';
+  resizer.removeAttribute('aria-valuenow');
+  try {
+    localStorage.removeItem(SIDE_WIDTH_KEY);
+  } catch {
+    // ignore
+  }
 });
 
 // Resizable Tree Table Columns (Drag to resize, Double-click to reset)

@@ -1586,3 +1586,22 @@ test('folder batch save isolates per-file serialization and write failures', asy
   assert.ok(failToast[0].includes('2') && failToast[0].includes('Disk full'));
   assert.ok(toasts.some(([msg, type]) => type === 'ok' && msg.includes('"out"')));
 });
+
+test('revealNode expands only the section and ancestors of a nested tag', async () => {
+  const store = new AppStore();
+  store.loadDocument(await parseDicomBuffer(await generateSampleDicomBuffer(), 'reveal.dcm'));
+  const sq = store.doc.datasetNodes.find((n) => n.tag === '00081115');
+  const item = sq.items[0];
+  const leaf = item.children[0];
+  store.collapseAll();
+  assert.deepEqual([...store.expandedIds], ['__main__']);
+
+  let treeEvents = 0;
+  store.subscribe((type) => { if (type === 'tree') treeEvents++; });
+  store.revealNode(leaf.id);
+  assert.deepEqual([...store.expandedIds].sort(), ['__main__', item.id, sq.id].sort());
+  assert.equal(treeEvents, 1);
+
+  store.revealNode('missing-node');
+  assert.equal(treeEvents, 1);
+});

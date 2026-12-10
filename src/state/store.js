@@ -64,6 +64,15 @@ async function isSameFile(entry, item) {
   }
 }
 
+/** First-visit theme follows the OS until the user picks one in Settings. */
+function systemTheme() {
+  try {
+    return globalThis.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  } catch {
+    return 'dark';
+  }
+}
+
 function safeStorageGet(key) {
   try {
     return localStorage.getItem(key);
@@ -106,7 +115,8 @@ export class AppStore {
     this.compareFileAId = null;
     this.compareFileBId = null;
     this.mobileTab = 'tree'; // 'files' | 'tree' | 'inspector' | 'pixel'
-    this.theme = safeStorageGet('dcm_editor_theme') || 'dark';
+    const savedTheme = safeStorageGet('dcm_editor_theme');
+    this.theme = savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : systemTheme();
     this.uiStyle = safeStorageGet('dcm_editor_ui') === 'raw' ? 'raw' : 'modern';
     this.lang = getLang();
     this.listeners = new Set();
@@ -805,6 +815,11 @@ export class AppStore {
   collapseAll() {
     this.getActiveEntry()?.session.collapseAll();
     this.emit('tree');
+  }
+
+  /** Expand just the ancestors of a node so a jump can scroll to it. */
+  revealNode(id) {
+    if (this.getActiveEntry()?.session.revealNode(id)) this.emit('tree');
   }
 
   setSearchQuery(q) {

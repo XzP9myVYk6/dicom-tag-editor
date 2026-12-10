@@ -15,6 +15,11 @@ import { t } from '../i18n.js';
 
 const TEXT_ENCODER = new TextEncoder();
 
+/** Row count from which the desktop tree renders only the rows in view (plus overscan). */
+export const VIRTUAL_MIN_ROWS = 400;
+const VIRTUAL_OVERSCAN = 24;
+const DEFAULT_ROW_HEIGHT = 31;
+
 export class TreeView {
   /**
    * @param {HTMLElement} container
@@ -31,7 +36,15 @@ export class TreeView {
     this.visibleRows = [];
     this.filterExpansion = new Map();
     this.inlineEditId = null;
+    this._virtual = false;
+    this._rowHeight = 0;
+    this._range = [0, 0];
+    this._scrollRaf = 0;
 
+    this.container.addEventListener('scroll', () => this._onScroll(), { passive: true });
+    if (typeof ResizeObserver === 'function') {
+      new ResizeObserver(() => this._onResize()).observe(this.container);
+    }
     this.container.addEventListener('click', (e) => this._onClick(e));
     this.container.addEventListener('dblclick', (e) => this._onDblClick(e));
     this.container.addEventListener('keydown', (e) => this._onKeyDown(e));
@@ -336,6 +349,7 @@ export class TreeView {
     this.container.setAttribute('aria-label', t('treeLabel'));
     if (!this.store.doc) {
       this.visibleRows = [];
+      this._setVirtual(false);
       this.container.innerHTML = '';
       this.container.removeAttribute('aria-activedescendant');
       return;
@@ -345,6 +359,7 @@ export class TreeView {
     this.visibleRows = this._buildVisibleRows();
 
     if (this.visibleRows.length === 0) {
+      this._setVirtual(false);
       this.container.removeAttribute('aria-activedescendant');
       this.container.innerHTML = `
         <div class="tree-empty">
@@ -355,99 +370,206 @@ export class TreeView {
       return;
     }
 
-    const htmlParts = [];
-    for (const row of this.visibleRows) {
-      const attrs = `id="tree-row-${row.id}" data-row-id="${row.id}" data-kind="${row.kind}" role="treeitem" aria-level="${row.depth + 1}" aria-selected="false"${row.hasChildren ? ` aria-expanded="${row.isExpanded}"` : ''}`;
-      const chevron = row.hasChildren
-        ? `<button type="button" class="tree-chevron" data-toggle="${row.id}" tabindex="-1" aria-label="${escapeHtml(t(row.isExpanded ? 'treeCollapseBranch' : 'treeExpandBranch'))}">${row.isExpanded ? icons.chevronDown(14) : icons.chevronRight(14)}</button>`
-        : '<span class="tree-chevron-spacer"></span>';
-      if (row.kind === 'section') {
-        htmlParts.push(`
-          <div class="tree-row tree-section-row section-${row.sectionType}" ${attrs}>
-            <div class="col-tag-group">
-              ${chevron}
-              <span class="section-label">${escapeHtml(row.label)}</span>
-              <span class="section-count">${row.count}</span>
-            </div>
-          </div>
-        `);
-        continue;
-      }
+    if (this._shouldVirtualize()) {
+      this._setVirtual(true);
+      this._measureRowHeight();
+      this._renderWindow(true, prevScroll);
+    } else {
+      this._setVirtual(false);
+      this.container.innerHTML = this.visibleRows.map((row) => this._rowHtml(row)).join('');
+      this.container.scrollTop = prevScroll;
+      this._syncSelection();
+    }
+    this._attachInlineEditor();
+  }
 
-      if (row.kind === 'item') {
-        const indent = this._computeIndent(row.depth);
-        htmlParts.push(`
-          <div class="tree-row tree-item-row" ${attrs}>
-            <div class="col-tag" style="padding-left:${indent}px">
-              ${chevron}
-              <span class="item-badge">Item #${row.itemIndex}</span>
-            </div>
-            <div class="col-name muted"><span class="tag-name">${escapeHtml(t('seqItemDesc', { n: row.childCount }))}</span></div>
-            <div class="col-vr"></div>
-            <div class="col-vm"></div>
-            <div class="col-len"></div>
-            <div class="col-val muted"></div>
-          </div>
-        `);
-        continue;
-      }
-
-      // Standard / Private / SQ tag row
-      const { n, spec, invalid, readOnlyReason, indent, vm, byteLen, nameHtml, valCellHtml } = this._buildTagRowParts(row);
-      const statusCls = `status-${n.status}`;
-      const invalidCls = invalid ? 'has-error' : '';
-      const privateCls = n.isPrivate ? 'is-private' : '';
-      const seqCls = n.isSequence ? 'is-sequence' : '';
-      const metaCls = n.isMeta ? 'is-meta' : '';
-
-      htmlParts.push(`
-        <div class="tree-row ${statusCls} ${invalidCls} ${privateCls} ${seqCls} ${metaCls}" ${attrs}>
-          <div class="col-tag" style="padding-left:${indent}px" title="${n.formattedTag}">
+  _rowHtml(row) {
+    const attrs = `id="tree-row-${row.id}" data-row-id="${row.id}" data-kind="${row.kind}" role="treeitem" aria-level="${row.depth + 1}" aria-selected="false"${row.hasChildren ? ` aria-expanded="${row.isExpanded}"` : ''}`;
+    const chevron = row.hasChildren
+      ? `<button type="button" class="tree-chevron" data-toggle="${row.id}" tabindex="-1" aria-label="${escapeHtml(t(row.isExpanded ? 'treeCollapseBranch' : 'treeExpandBranch'))}">${row.isExpanded ? icons.chevronDown(14) : icons.chevronRight(14)}</button>`
+      : '<span class="tree-chevron-spacer"></span>';
+    if (row.kind === 'section') {
+      return `
+        <div class="tree-row tree-section-row section-${row.sectionType}" ${attrs}>
+          <div class="col-tag-group">
             ${chevron}
-            <span class="tag-code">${n.formattedTag}</span>
-          </div>
-          <div class="col-name" title="${escapeHtml(n.name)} (${escapeHtml(n.keyword)})">
-            ${nameHtml}
-          </div>
-          <div class="col-vr">
-            <span class="vr-pill vr-cat-${spec.category}" title="${escapeHtml(spec.name)}">${escapeHtml(n.vr)}</span>
-          </div>
-          <div class="col-vm">${vm}</div>
-          <div class="col-len">${byteLen}</div>
-          <div class="col-val${readOnlyReason ? ' has-readonly-badge' : ''}">
-            ${valCellHtml}
+            <span class="section-label">${escapeHtml(row.label)}</span>
+            <span class="section-count">${row.count}</span>
           </div>
         </div>
-      `);
+      `;
     }
 
-    this.container.innerHTML = htmlParts.join('');
-    this.container.scrollTop = prevScroll;
-    this._syncSelection();
+    if (row.kind === 'item') {
+      const indent = this._computeIndent(row.depth);
+      return `
+        <div class="tree-row tree-item-row" ${attrs}>
+          <div class="col-tag" style="padding-left:${indent}px">
+            ${chevron}
+            <span class="item-badge">Item #${row.itemIndex}</span>
+          </div>
+          <div class="col-name muted"><span class="tag-name">${escapeHtml(t('seqItemDesc', { n: row.childCount }))}</span></div>
+          <div class="col-vr"></div>
+          <div class="col-vm"></div>
+          <div class="col-len"></div>
+          <div class="col-val muted"></div>
+        </div>
+      `;
+    }
 
-    if (this.inlineEditId) {
-      const inp = this.container.querySelector(`input[data-inline-id="${this.inlineEditId}"]`);
-      if (inp) {
-        inp.focus();
-        inp.select();
-        inp.addEventListener('blur', () => this._commitInlineEdit(inp));
-        inp.addEventListener('keydown', (e) => {
-          if (e.isComposing || e.keyCode === 229) return;
-          if (e.key === 'Enter') {
-            e.preventDefault();
-            e.stopPropagation();
-            this._commitInlineEdit(inp);
-            this.container.focus({ preventScroll: true });
-          } else if (e.key === 'Escape') {
-            e.preventDefault();
-            e.stopPropagation();
-            this.inlineEditId = null;
-            this.render();
-            this.container.focus({ preventScroll: true });
-          }
-        });
+    // Standard / Private / SQ tag row
+    const { n, spec, invalid, readOnlyReason, indent, vm, byteLen, nameHtml, valCellHtml } = this._buildTagRowParts(row);
+    const statusCls = `status-${n.status}`;
+    const invalidCls = invalid ? 'has-error' : '';
+    const privateCls = n.isPrivate ? 'is-private' : '';
+    const seqCls = n.isSequence ? 'is-sequence' : '';
+    const metaCls = n.isMeta ? 'is-meta' : '';
+
+    return `
+      <div class="tree-row ${statusCls} ${invalidCls} ${privateCls} ${seqCls} ${metaCls}" ${attrs}>
+        <div class="col-tag" style="padding-left:${indent}px" title="${n.formattedTag}">
+          ${chevron}
+          <span class="tag-code">${n.formattedTag}</span>
+        </div>
+        <div class="col-name" title="${escapeHtml(n.name)} (${escapeHtml(n.keyword)})">
+          ${nameHtml}
+        </div>
+        <div class="col-vr">
+          <span class="vr-pill vr-cat-${spec.category}" title="${escapeHtml(spec.name)}">${escapeHtml(n.vr)}</span>
+        </div>
+        <div class="col-vm">${vm}</div>
+        <div class="col-len">${byteLen}</div>
+        <div class="col-val${readOnlyReason ? ' has-readonly-badge' : ''}">
+          ${valCellHtml}
+        </div>
+      </div>
+    `;
+  }
+
+  _attachInlineEditor() {
+    if (!this.inlineEditId) return;
+    const inp = this.container.querySelector(`input[data-inline-id="${this.inlineEditId}"]`);
+    if (!inp) return;
+    inp.focus();
+    inp.select();
+    inp.addEventListener('blur', () => this._commitInlineEdit(inp));
+    inp.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        this._commitInlineEdit(inp);
+        this.container.focus({ preventScroll: true });
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.inlineEditId = null;
+        this.render();
+        this.container.focus({ preventScroll: true });
       }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Windowed rendering: large trees (e.g. enhanced multi-frame functional groups) mount only the
+  // rows in view between two spacers, so expanding tens of thousands of rows stays responsive.
+  // Rows get one uniform height (measured from a real row) so offsets are index * height.
+  // ---------------------------------------------------------------------------
+
+  _isMobileLayout() {
+    return typeof window !== 'undefined' && window.innerWidth <= 820;
+  }
+
+  _shouldVirtualize() {
+    // Mobile uses wrapping two-line cards with variable heights, so it keeps the full render.
+    return this.visibleRows.length >= VIRTUAL_MIN_ROWS && !this._isMobileLayout();
+  }
+
+  _setVirtual(on) {
+    this._virtual = on;
+    this._range = [0, 0];
+    this.container.classList.toggle('is-virtual', on);
+  }
+
+  _measureRowHeight() {
+    const probe = this.visibleRows.find((row) => row.kind === 'tag') || this.visibleRows[0];
+    this.container.classList.remove('is-virtual');
+    this.container.innerHTML = this._rowHtml(probe);
+    const height = this.container.firstElementChild?.getBoundingClientRect().height || 0;
+    this.container.classList.add('is-virtual');
+    this._rowHeight = height >= 12 ? height : DEFAULT_ROW_HEIGHT;
+    this.container.style.setProperty('--tree-row-h', `${this._rowHeight}px`);
+  }
+
+  _windowFor(scrollTop) {
+    const rowHeight = this._rowHeight || DEFAULT_ROW_HEIGHT;
+    const total = this.visibleRows.length;
+    const viewHeight = this.container.clientHeight || 600;
+    const top = Math.min(Math.max(0, scrollTop), Math.max(0, total * rowHeight - viewHeight));
+    const first = Math.min(total, Math.floor(top / rowHeight));
+    const lastNeeded = Math.min(total, first + Math.ceil(viewHeight / rowHeight) + 1);
+    return {
+      top,
+      needStart: first,
+      needEnd: lastNeeded,
+      start: Math.max(0, first - VIRTUAL_OVERSCAN),
+      end: Math.min(total, lastNeeded + VIRTUAL_OVERSCAN),
+    };
+  }
+
+  _windowCovers(win) {
+    return win.needStart >= this._range[0] && win.needEnd <= this._range[1];
+  }
+
+  _renderWindow(force = false, scrollTop = this.container.scrollTop) {
+    const win = this._windowFor(scrollTop);
+    if (!force && this._windowCovers(win)) return;
+    const rowHeight = this._rowHeight || DEFAULT_ROW_HEIGHT;
+    const total = this.visibleRows.length;
+    this._range = [win.start, win.end];
+    const parts = [`<div class="tree-virtual-spacer" aria-hidden="true" style="height:${win.start * rowHeight}px"></div>`];
+    for (let i = win.start; i < win.end; i++) parts.push(this._rowHtml(this.visibleRows[i]));
+    parts.push(`<div class="tree-virtual-spacer" aria-hidden="true" style="height:${(total - win.end) * rowHeight}px"></div>`);
+    this.container.innerHTML = parts.join('');
+    if (force) this.container.scrollTop = win.top;
+    this._syncSelection();
+  }
+
+  _onScroll() {
+    if (!this._virtual || this._scrollRaf) return;
+    this._scrollRaf = requestAnimationFrame(() => {
+      this._scrollRaf = 0;
+      if (!this._virtual) return;
+      if (this._windowCovers(this._windowFor(this.container.scrollTop))) return;
+      // Scrolling the inline editor out of the mounted window commits it instead of losing input.
+      if (this.inlineEditId) {
+        this.container.querySelector('.inline-edit-input')?.blur();
+        if (!this._virtual) return;
+      }
+      this._renderWindow(false);
+    });
+  }
+
+  _onResize() {
+    if (!this.store.doc || this.visibleRows.length === 0) return;
+    if (this._shouldVirtualize() !== this._virtual) {
+      this.render('layout');
+    } else if (this._virtual) {
+      this._renderWindow(false);
     }
+  }
+
+  /** Virtual mode: move scrollTop so the row is in view ('nearest' semantics). */
+  _scrollRowIntoView(id) {
+    const index = this.visibleRows.findIndex((row) => row.id === id);
+    if (index < 0) return false;
+    const rowHeight = this._rowHeight || DEFAULT_ROW_HEIGHT;
+    const rowTop = index * rowHeight;
+    const viewTop = this.container.scrollTop;
+    const viewHeight = this.container.clientHeight;
+    if (rowTop < viewTop) this.container.scrollTop = rowTop;
+    else if (rowTop + rowHeight > viewTop + viewHeight) this.container.scrollTop = rowTop + rowHeight - viewHeight;
+    return true;
   }
 
   _getRowElement(id) {
@@ -472,8 +594,14 @@ export class TreeView {
       }
     }
 
-    const active = selected || this._getRowElement(this.visibleRows[0].id);
+    // A selected row scrolled out of the virtual window has no element; never mark another row.
+    const selectionUnmounted = !selected && this._virtual && this.visibleRows.some((row) => row.id === this.store.selectedId);
+    const active = selected || (selectionUnmounted ? null : this.container.querySelector('.tree-row'));
     this.container.querySelector('.tree-row.is-active')?.classList.remove('is-active');
+    if (!active) {
+      this.container.removeAttribute('aria-activedescendant');
+      return;
+    }
     active.classList.add('is-active');
     this.container.setAttribute('aria-activedescendant', active.id);
   }
@@ -503,6 +631,7 @@ export class TreeView {
     }
     if (!canEditNodeValue(info.node, info, this.store.doc)) return;
     this.inlineEditId = nodeId;
+    if (this._virtual) this._scrollRowIntoView(nodeId);
     this.render();
   }
 
@@ -646,6 +775,10 @@ export class TreeView {
 
   scrollToNode(id) {
     requestAnimationFrame(() => {
+      if (this._virtual) {
+        if (this._scrollRowIntoView(id)) this._renderWindow(false);
+        return;
+      }
       this._getRowElement(id)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     });
   }

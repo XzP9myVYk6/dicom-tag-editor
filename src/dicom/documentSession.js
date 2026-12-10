@@ -227,6 +227,22 @@ export class DicomDocumentSession {
     this.expandedIds = new Set(['__main__']);
   }
 
+  /**
+   * Expand only the section, sequences, and items that contain `targetId` so it becomes a visible
+   * row, leaving every unrelated branch untouched (unlike expandAll on large multi-frame files).
+   * @param {string} targetId
+   * @returns {boolean} whether the node was found
+   */
+  revealNode(targetId) {
+    const info = this.findNodeInfo(targetId);
+    if (!info) return false;
+    this.expandedIds.add(info.section === 'meta' ? '__meta__' : '__main__');
+    for (const crumb of info.breadcrumbs.slice(0, -1)) {
+      if (crumb.id) this.expandedIds.add(crumb.id);
+    }
+    return true;
+  }
+
   findNodeInfo(targetId) {
     if (!this.doc || !targetId) return null;
 

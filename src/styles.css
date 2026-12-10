@@ -1258,16 +1258,23 @@ code {
   flex-direction: column;
   min-height: 0;
   background: var(--bg-canvas);
+  /* Clip the fixed-width header so it never paints over the side pane, and let the tag
+     table size its columns from the pane width (container query below). */
+  overflow: hidden;
+  container: tree-pane / inline-size;
 }
 
 .pane-resizer {
   width: 5px;
   cursor: col-resize;
+  touch-action: none;
+  outline: none;
   background: var(--border);
   flex-shrink: 0;
   transition: background 0.12s;
 }
 .pane-resizer:hover,
+.pane-resizer:focus-visible,
 .pane-resizer.active {
   background: var(--accent);
 }
@@ -1346,6 +1353,8 @@ code {
 .chip {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
+  white-space: nowrap;
   gap: 4px;
   padding: 4px 9px;
   border-radius: 99px;
@@ -1386,10 +1395,29 @@ code {
 .tree-table-header,
 .tree-row {
   display: grid;
-  grid-template-columns: var(--col-tag-w) var(--col-name-w) var(--col-vr-w) var(--col-vm-w) var(--col-len-w) minmax(150px, 1fr);
+  /* User-resized widths are capped by the pane width so the Value column always keeps room. */
+  grid-template-columns:
+    min(var(--col-tag-w), 30cqi) min(var(--col-name-w), 34cqi)
+    var(--col-vr-w) var(--col-vm-w) var(--col-len-w) minmax(120px, 1fr);
   align-items: center;
   gap: 0;
   padding-right: 12px;
+}
+
+/* Narrow tree pane (side-by-side windows, tablets, small laptops): drop VM/Len (still shown in
+   the inspector) and shrink Tag/Keyword so the Value column stays readable. */
+@container tree-pane (max-width: 899px) {
+  .tree-table-header,
+  .tree-row {
+    grid-template-columns:
+      min(var(--col-tag-w), 27cqi) min(var(--col-name-w), 31cqi) var(--col-vr-w) minmax(96px, 1fr);
+  }
+  .tree-table-header .col-vm,
+  .tree-table-header .col-len,
+  .tree-row .col-vm,
+  .tree-row .col-len {
+    display: none;
+  }
 }
 
 .tree-table-header {
@@ -1467,6 +1495,16 @@ code {
 
 .tree-row:hover {
   background: var(--bg-hover);
+}
+
+/* Virtual (windowed) tree: uniform row height so offsets are index * height. */
+.tree-body.is-virtual .tree-row {
+  height: var(--tree-row-h, 31px);
+  min-height: 0;
+  overflow: hidden;
+}
+.tree-virtual-spacer {
+  pointer-events: none;
 }
 
 .tree-row.selected {
@@ -2390,7 +2428,8 @@ code {
 .pixel-canvas-wrap {
   position: relative;
   background: #000;
-  height: 220px;
+  /* Shrink the docked preview on short windows so the inspector above keeps usable room. */
+  height: clamp(120px, calc(100vh - 560px), 220px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -5076,11 +5115,25 @@ kbd {
   }
 
   .topbar {
+    position: relative;
     height: auto;
     min-height: 48px;
     padding: 6px 10px;
     flex-wrap: wrap;
     gap: 6px;
+  }
+
+  /* Keep Save and Settings on the brand row so they never scroll out of the toolbar. */
+  .topbar #save-split-btn,
+  .topbar #btn-settings {
+    position: absolute;
+    top: 8px;
+  }
+  .topbar #btn-settings {
+    right: 10px;
+  }
+  .topbar #save-split-btn {
+    right: 48px;
   }
 
   .toolbar-sep,
