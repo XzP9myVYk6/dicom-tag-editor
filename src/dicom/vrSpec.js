@@ -283,7 +283,8 @@ export function getVrSpec(vr) {
 export function validateVrValue(vr, value, tag = '') {
   const spec = getVrSpec(vr);
   const messages = [];
-  let severity = 'ok';
+  // Cast, not annotate: pushError/pushWarn reassign it inside closures TS cannot follow.
+  let severity = /** @type {'ok' | 'warning' | 'error'} */ ('ok');
 
   if (spec.category === 'binary' || spec.category === 'sequence') {
     return { valid: true, severity: 'ok', messages: [] };

@@ -19,19 +19,27 @@ function getVal(nodes, hex) {
 }
 
 /**
+ * One QA finding. `severity` matches the list it is in: 'error', 'warning' or 'info'.
+ * @typedef {{ code: string, severity: string, tag?: string, nodeId?: string, params?: Record<string, any> }} QaIssue
+ */
+
+/**
  * Run deterministic conformance & integrity checks on a parsed DICOM document.
  * @param {any} doc
  * @returns {{
- *   errors: Array<{ code: string, severity: 'error', tag?: string, nodeId?: string, params?: Record<string, any> }>,
- *   warnings: Array<{ code: string, severity: 'warning', tag?: string, nodeId?: string, params?: Record<string, any> }>,
- *   infos: Array<{ code: string, severity: 'info', tag?: string, nodeId?: string, params?: Record<string, any> }>,
+ *   errors: QaIssue[],
+ *   warnings: QaIssue[],
+ *   infos: QaIssue[],
  *   phiCount: number,
  *   checkedRules: number,
  * }}
  */
 export function runDicomQaCheck(doc) {
+  /** @type {QaIssue[]} */
   const errors = [];
+  /** @type {QaIssue[]} */
   const warnings = [];
+  /** @type {QaIssue[]} */
   const infos = [];
   if (!doc) return { errors, warnings, infos, phiCount: 0, checkedRules: 0 };
 
@@ -42,6 +50,7 @@ export function runDicomQaCheck(doc) {
   // 1) Recursive VR validation errors & PHI count & charset checks
   let phiCount = 0;
   let charsetIssueCount = 0;
+  /** @type {{ id: string, charset: string } | null} */
   let firstCharsetIssue = null;
 
   const walk = (nodes, inheritedCharset) => {
@@ -92,8 +101,8 @@ export function runDicomQaCheck(doc) {
       code: 'qaCharsetMismatch',
       severity: 'warning',
       tag: '(0008,0005)',
-      nodeId: firstCharsetIssue.id,
-      params: { count: charsetIssueCount, charset: firstCharsetIssue.charset || '(default ASCII)' },
+      nodeId: firstCharsetIssue?.id,
+      params: { count: charsetIssueCount, charset: firstCharsetIssue?.charset || '(default ASCII)' },
     });
   }
 

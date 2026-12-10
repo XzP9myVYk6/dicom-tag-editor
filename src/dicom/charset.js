@@ -22,6 +22,7 @@ const JIS_ROMAN = 'jis-roman';
 const KATAKANA = 'katakana';
 const JIS_208 = 'jis-x-0208';
 const JIS_212 = 'jis-x-0212';
+/** @type {Map<string, [string, number, string, number]>} */
 const ESCAPES = new Map([
   ['(B', ['6', 0, ASCII, 2]],
   ['(J', ['13', 0, JIS_ROMAN, 2]],
@@ -30,7 +31,7 @@ const ESCAPES = new Map([
   ['$(D', ['159', 0, JIS_212, 3]],
   ['$)C', ['149', 1, 'euc-kr', 3]],
   ['$)A', ['58', 1, 'gbk', 3]],
-  ...SINGLE_BYTE_SETS.map(([id, esc, decoder]) => [`-${esc}`, [id, 1, decoder, 2]]),
+  ...SINGLE_BYTE_SETS.map(([id, esc, decoder]) => /** @type {[string, [string, number, string, number]]} */ ([`-${esc}`, [id, 1, decoder, 2]])),
 ]);
 const LEGACY_BY_ID = new Map(SINGLE_BYTE_SETS.map(([id, , decoder]) => [id, decoder]));
 const EXTENDED_CHARSET_VRS = new Set(['SH', 'LO', 'ST', 'PN', 'LT', 'UT', 'UC']);

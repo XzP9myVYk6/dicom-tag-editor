@@ -78,6 +78,7 @@ function buildSyntheticCtPhantom(size = 256) {
   return bytes;
 }
 
+/** @returns {Promise<ArrayBuffer>} a freshly written Part 10 file (the buffer is not shared) */
 export async function generateSampleDicomBuffer() {
   const size = 256;
   const pixelBytes = buildSyntheticCtPhantom(size);
@@ -202,5 +203,5 @@ export async function generateSampleDicomBuffer() {
   };
 
   const bytes = await writeDicomDocument(doc);
-  return bytes.buffer;
+  return /** @type {ArrayBuffer} */ (bytes.buffer);
 }

@@ -40,7 +40,7 @@ export async function copyTextToClipboard(text) {
  * @param {Document} [documentObj] document that hosts the temporary link (defaults to the global one)
  */
 export function downloadBlobBytes(data, mimeType, fileName, documentObj = globalThis.document) {
-  const url = URL.createObjectURL(new Blob([data], { type: mimeType }));
+  const url = URL.createObjectURL(new Blob([/** @type {BlobPart} */ (data)], { type: mimeType }));
   const link = documentObj.createElement('a');
   link.href = url;
   link.download = fileName;

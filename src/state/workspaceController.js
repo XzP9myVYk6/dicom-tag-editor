@@ -70,6 +70,10 @@ function matchesShortcut(event, binding) {
   return event.key.toLowerCase() === binding.key || (binding.code && event.code === binding.code);
 }
 
+/**
+ * @param {{ store: import('./store.js').AppStore, actions?: Record<string, (...args: any[]) => any> }} deps
+ *   `actions` are the host's UI callbacks (open dialogs, save, export, ...); each one is optional.
+ */
 export function createWorkspaceController({ store, actions = {} }) {
   const getViewState = () => deriveWorkspaceViewState(store, { canFolderSave: actions.canFolderSave?.() });
   const canEdit = (state) => state.canEdit;
@@ -253,6 +257,7 @@ export function createWorkspaceController({ store, actions = {} }) {
   }
 
   function getMenuItems(layout, state = getViewState()) {
+    /** @type {Array<{ sep?: boolean } & Record<string, any>>} */
     const items = [];
     for (const id of layout) {
       if (id === null) {

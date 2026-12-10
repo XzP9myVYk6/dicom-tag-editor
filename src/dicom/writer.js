@@ -541,6 +541,7 @@ export async function writeDicomDocumentWithLayout(doc) {
   }
 
   landmarks.mainOffset = mainOffset;
+  /** @type {number | null} */
   let pixelPosition = null;
   const rootLayout = (node, position, chunk) => {
     if (node.group === 0x7fe0 && node.element === 0x0010) pixelPosition = position;

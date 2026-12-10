@@ -107,6 +107,8 @@ const isInternalFileDrag = (e) => Array.from(e.dataTransfer?.types || []).includ
  * @returns {PlatformIoPort}
  */
 export function createBrowserIoAdapter({ fileInput, dragOverlay, windowObj, documentObj } = {}) {
+  // `any`: the File System Access and Launch Queue APIs are not in TypeScript's DOM lib.
+  /** @type {() => any} */
   const win = () => windowObj ?? globalThis.window;
   const doc = () => documentObj ?? globalThis.document;
   const secure = () => Boolean(win()?.isSecureContext);

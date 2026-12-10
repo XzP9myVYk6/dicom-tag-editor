@@ -304,7 +304,10 @@ function isZeroPadding(bytes, start, end) {
   return bytes.subarray(start, end).every((byte) => byte === 0);
 }
 
-/** Rank raw transfer syntaxes by a bounded, allocation-free probe of element headers. */
+/**
+ * Rank raw transfer syntaxes by a bounded, allocation-free probe of element headers.
+ * @returns {string} the best-scoring raw transfer syntax UID
+ */
 function detectRawSyntax(bytes, view, startOffset) {
   let paddingStart;
   const probe = (explicit, littleEndian) => {
@@ -342,6 +345,7 @@ function detectRawSyntax(bytes, view, startOffset) {
     }
     return score;
   };
+  /** @type {[string, number][]} */
   const candidates = [
     ['1.2.840.10008.1.2.1', probe(true, true)],
     ['1.2.840.10008.1.2', probe(false, true)],

@@ -57,6 +57,7 @@ export class PixelViewportSession {
     this.doc = null;
     this.pixelVersion = -1;
     this.meta = null;
+    /** @type {import('./pixelRenderer.js').DecodedFrame | null} */
     this.decoded = null;
     this.frameIndex = 0;
     this.windowMode = 'tag'; // 'tag' | 'auto' | 'manual'
@@ -136,6 +137,7 @@ export class PixelViewportSession {
    * Decode and activate a frame, cancelling any superseded async loads.
    * For scalar frames in 'tag' or 'auto' mode, updates wc/ww via resolveWindow().
    */
+  /** @param {number} [frameIndex] @param {{ validate?: () => boolean }} [options] */
   async loadFrame(frameIndex = this.frameIndex, { validate } = {}) {
     const token = ++this._loadToken;
     const doc = this.doc;
@@ -151,6 +153,7 @@ export class PixelViewportSession {
     const targetFrame = Math.max(0, Math.min(totalFrames - 1, Math.trunc(frameIndex)));
     this.frameIndex = targetFrame;
 
+    /** @type {import('./pixelRenderer.js').DecodedFrame} */
     let decoded;
     try {
       decoded = await decodePixelFrame(meta, targetFrame);
@@ -423,6 +426,8 @@ export class PixelViewportSession {
    * Produce a rendered canvas for export using the exact same W/L, invert, and
    * overlay resolution path as live rendering. Reuses `existingCanvas` only when
    * it matches the requested document, pixelVersion, and frameIndex.
+   * @param {{ doc?: object, pixelVersion?: number, frameIndex?: number, createCanvas?: () => any,
+   *   existingCanvas?: any, forceRedecode?: boolean }} [options]
    */
   async exportFrame({
     doc = this.doc,

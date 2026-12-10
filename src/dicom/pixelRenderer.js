@@ -508,11 +508,35 @@ function grayscaleBitmapBytes(bitmap) {
 }
 
 /**
- * Decode a single frame into either:
- *  - { kind: 'scalar', width, height, values: Float32Array, min, max, autoWC, autoWW }
- *  - { kind: 'rgb', width, height, rgba: Uint8ClampedArray }
- *  - { kind: 'bitmap', width, height, bitmap: ImageBitmap }
- *  - { kind: 'unsupported', reason: string, codec: string }
+ * A decoded frame. `kind` selects which of the optional fields are present:
+ *  - 'scalar': width, height, values, min, max, autoWC, autoWW, rescale*, window*, voiFunction
+ *  - 'rgb': width, height, rgba
+ *  - 'bitmap': width, height, bitmap
+ *  - 'unsupported': reason, codec
+ * @typedef {object} DecodedFrame
+ * @property {string} kind 'scalar' | 'rgb' | 'bitmap' | 'unsupported'
+ * @property {number} [width]
+ * @property {number} [height]
+ * @property {Float32Array | Int32Array | Uint16Array | Int16Array | Uint8Array} [values]
+ * @property {number} [min]
+ * @property {number} [max]
+ * @property {number} [autoWC]
+ * @property {number} [autoWW]
+ * @property {number} [rescaleSlope]
+ * @property {number} [rescaleIntercept]
+ * @property {number | null} [windowCenter]
+ * @property {number | null} [windowWidth]
+ * @property {string} [voiFunction]
+ * @property {Uint8ClampedArray} [rgba]
+ * @property {ImageBitmap} [bitmap]
+ * @property {Array<object>} [overlays]
+ * @property {string} [reason]
+ * @property {string} [codec]
+ */
+
+/**
+ * Decode a single frame.
+ * @returns {Promise<DecodedFrame>}
  */
 export async function decodePixelFrame(meta, frameIndex = 0) {
   if (!meta) {
@@ -825,6 +849,10 @@ function decodeUncompressedBytes(rawBytes, meta, frameIndex) {
 
 /**
  * Render decoded frame onto a target HTMLCanvasElement with Window/Level, Invert, and Overlays.
+ * @param {HTMLCanvasElement | OffscreenCanvas} canvas
+ * @param {DecodedFrame} decoded
+ * @param {object} meta
+ * @param {{ wc?: number | null, ww?: number | null, invert?: boolean, showOverlays?: boolean }} [options]
  */
 export function renderFrameToCanvas(canvas, decoded, meta, { wc, ww, invert = false, showOverlays = true } = {}) {
   const ctx = canvas.getContext('2d');

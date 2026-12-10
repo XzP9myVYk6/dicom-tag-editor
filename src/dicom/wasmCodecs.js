@@ -118,6 +118,7 @@ export async function decodeWasmFrame(codec, bytes) {
     const bytesPerSample = info.bitsPerSample > 8 ? 2 : 1;
     // Copy out of the WASM heap before delete() frees it.
     let data = new Uint8Array(decoder.getDecodedBuffer());
+    /** @type {0 | 1} */
     let planarConfig = 0;
     if (codec === 'jpeg-ls' && info.componentCount > 1) {
       const interleave = decoder.getInterleaveMode();
