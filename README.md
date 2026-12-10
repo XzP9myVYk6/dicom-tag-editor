@@ -50,11 +50,17 @@ All parsing, editing, VR validation, multi-file comparison, anonymization, pixel
   - Built-in **File Open Error Diagnostics** modal inspecting Part 10 `DICM` header, detected non-DICOM signatures, failure offset, and hex preview
 - **Collapsible Pixel Preview Dock & Full-Pane `Pixel` View Mode**
   - Switch to full-pane **`Pixel`** mode from the topbar (`Tree | Pixel | SR | Raw | Compare`) or expand directly from the dock header to inspect high-res slices and burned-in PHI text
-  - Supports uncompressed Grayscale (8/16-bit signed/unsigned, `MONOCHROME1/2`, Rescale Slope/Intercept), RGB, `YBR_FULL`, `YBR_FULL_422`, **RLE Lossless**, **JPEG Lossless (`.57` / `.70`)**, **JPEG Baseline**, **DICOM Overlay planes (`60xx,3000` & embedded bit-planes)**, multi-frame stepping, and 1-click **PNG export**
+  - Supports uncompressed Grayscale (8/16-bit signed/unsigned, `MONOCHROME1/2`, Rescale Slope/Intercept), RGB, `YBR_FULL`, `YBR_FULL_422`, **RLE Lossless**, **JPEG Lossless (`.57` / `.70`)**, **JPEG Baseline**, **JPEG 2000**, **JPEG-LS** and **HTJ2K** (lazily loaded WebAssembly decoders from OpenJPEG, CharLS and OpenJPH), **DICOM Overlay planes (`60xx,3000` & embedded bit-planes)**, multi-frame stepping, and 1-click **PNG export**
   - Interactive mouse/touch drag Window Center/Width (`WC/WW`), CT presets (`Brain`, `Soft`, `Lung`, `Bone`), wheel zoom, `Shift+Drag` pan, Invert, and live cursor `(X, Y)` + pixel/HU readout
 - **Dual UI Styles (`Modern` / `Raw`), Bilingual UI & Mobile Support**
   - Instant **English (`EN`) / Korean (`KO`)**, **Dark / Light** theme, and **Modern / Raw (terminal wireframe)** UI switching via Settings (`⚙`)
   - Dedicated mobile bottom tab navigation (`Files` / `Tags` / `Inspect` / `Pixel`) and 2-row card layout on narrow screens
+  - Follows the OS light/dark preference until you pick a theme; resizable side pane (drag, touch, or arrow keys) that remembers its width
+- **Large Files Stay Responsive**
+  - The tag tree renders only the rows in view once it passes 400 rows, so expanding a 27,000-tag multi-frame functional groups sequence stays instant
+  - Command palette and QA jumps expand only the target tag's ancestors
+- **No Third-Party Requests**
+  - Fonts (Pretendard, JetBrains Mono) and codecs are self-hosted under `vendor/` (see [vendor/README.md](./vendor/README.md)), and a Content-Security-Policy restricts the page to its own origin
 - **Installable Desktop / Offline App (PWA)**
   - Install as a standalone desktop app from Chrome / Edge with offline Service Worker caching
   - Registers OS **`.dcm` / `.dicom` / `.dcm.gz` file handler** (`launchQueue`) so you can open DICOM files directly from File Explorer with direct `Ctrl+S` overwrite support
@@ -89,7 +95,9 @@ All parsing, editing, VR validation, multi-file comparison, anonymization, pixel
 - `src/utils/` — Shared UI helpers (`uiHelpers.js`) and ZIP archive writer (`zipWriter.js`).
 - `src/main.js`, `src/i18n.js`, `src/styles.css`, `sw.js` — App bootstrap, EN/KO localization, dual-style CSS, and offline PWA Service Worker.
 - `index.html`, `ko/index.html`, `scripts/build-pages.mjs` — Static English (`/`) and Korean (`/ko/`) landing pages with bidirectional `hreflang` and localized metadata/JSON-LD, kept in sync by `node scripts/build-pages.mjs`.
-- `tests/` — Node.js `node:test` suites covering DICOM core, regressions, anonymizer, tag query/projection, pixel viewport session, workspace controller, file I/O, UI/store state, and PWA/docs/architecture guards.
+- `vendor/` — Self-hosted fonts and decode-only WebAssembly codecs, with versions and licenses in `vendor/README.md`.
+- `tests/` — Node.js `node:test` suites covering DICOM core, regressions, anonymizer, tag query/projection, pixel viewport session, WebAssembly codecs, workspace controller, file I/O, UI/store state, and PWA/docs/architecture guards.
+- `e2e/` — Playwright browser tests for layout, large-tree virtualization, CSP/fonts, and codec previews.
 
 ---
 
@@ -107,12 +115,19 @@ No build step is required.
   ```bash
   node --test tests/*.test.mjs
   ```
-  Runs all 9 test suites under `tests/` (`dicom-core`, `dicom-regressions`, `anonymizer`, `tag-query`, `pixel-session`, `workspace-controller`, `file-io`, `ui-state`, and `pwa-docs-dcmdump`).
+  Runs all 10 test suites under `tests/` (`dicom-core`, `dicom-regressions`, `anonymizer`, `tag-query`, `pixel-session`, `wasm-codecs`, `workspace-controller`, `file-io`, `ui-state`, and `pwa-docs-dcmdump`). No `npm install` is needed for these.
+- **Typecheck and Browser Tests (dev tooling only, the app itself has no dependencies):**
+  ```bash
+  npm ci
+  npm run typecheck                         # tsc checkJs over src/dicom, src/io, src/state, src/utils
+  npx playwright install chromium
+  npm run test:e2e                          # Playwright, serves the repo on 127.0.0.1:4173
+  ```
 - **Domain Glossary:** See [GLOSSARY.md](./GLOSSARY.md) for the canonical domain terminology used across the editor.
 
 ## Deployment (GitHub Pages)
 
-1. Push to the `main` branch — `.github/workflows/deploy.yml` verifies `index.html` and `ko/index.html` via `node scripts/build-pages.mjs --check`, runs the Node 22 regression test suite, applies commit-hash cache busting across `index.html`, `ko/index.html`, `src/`, and `sw.js`, updates `sitemap.xml` and JSON-LD `dateModified`, and deploys to GitHub Pages.
+1. Push to the `main` branch — `.github/workflows/deploy.yml` verifies `index.html` and `ko/index.html` via `node scripts/build-pages.mjs --check`, runs the Node 22 regression test suite and the typecheck, applies commit-hash cache busting across `index.html`, `ko/index.html`, `src/`, and `sw.js`, updates `sitemap.xml` and JSON-LD `dateModified`, runs the Playwright tests against that built artifact, and deploys to GitHub Pages.
 2. In your repository **Settings → Pages → Build and deployment → Source**, select **GitHub Actions**.
 3. To use a custom domain (e.g., `dcm.tyty.uk`), configure a DNS `CNAME` record pointing to `<username>.github.io` and set the domain under **Settings → Pages → Custom domain**.
 
