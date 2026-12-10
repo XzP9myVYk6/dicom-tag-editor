@@ -32,6 +32,12 @@ jobs:
       - name: Run regression tests
         run: node --test tests/*.test.mjs
 
+      - name: Install dev tooling
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
       - name: Setup Pages
         uses: actions/configure-pages@v5
 
@@ -65,6 +71,14 @@ jobs:
           sm.write_text(re.sub(r"<lastmod>[^<]+</lastmod>", f"<lastmod>{today}</lastmod>", sm.read_text(encoding="utf-8")), encoding="utf-8")
           print(f"Applied cache-busting query ?v={ver}, dateModified={today}, and sitemap lastmod={today}")
           EOF
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run end-to-end tests against the built artifact
+        run: npx playwright test
+        env:
+          E2E_ROOT: _site
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3

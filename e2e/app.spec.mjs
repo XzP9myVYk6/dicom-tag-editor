@@ -32,6 +32,21 @@ test('loads and opens a file with no console errors, CSP violations or third-par
   expect(errors).toEqual([]);
 });
 
+test('the Korean page loads its fonts and scripts without CSP errors', async ({ page }) => {
+  const errors = [];
+  const failed = [];
+  page.on('console', (msg) => { if (msg.type() === 'error') errors.push(msg.text()); });
+  page.on('pageerror', (err) => errors.push(err.message));
+  page.on('response', (res) => { if (res.status() >= 400) failed.push(`${res.status()} ${res.url()}`); });
+  await page.goto('/ko/');
+  await page.click('#btn-welcome-sample');
+  await expect(page.locator('#tree-body .tree-row[data-kind="tag"]').first()).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+  expect(await page.evaluate(() => document.fonts.check('16px "Pretendard Variable"', '가'))).toBe(true);
+  expect(failed).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
 for (const width of [960, 1024, 1100, 1280, 1440]) {
   test(`tag Value column stays readable and the header stays inside the tree pane at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 800 });
