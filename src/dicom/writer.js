@@ -16,7 +16,7 @@ import {
   validateVrValue,
 } from './vrSpec.js';
 import { getTransferSyntaxInfo, parseTagString, tagHex } from './dictionary.js';
-import { encodeDicomString } from './charset.js';
+import { encodeDicomString, keepsUndecodableRawText } from './charset.js';
 import { DICOMDIR_SOP_CLASS, getSopInstanceUid } from './documentSession.js';
 import { DEIDENTIFIED_META_TAGS } from './anonymizer.js';
 // Same Implementation Class UID the sample generator writes.
@@ -233,9 +233,11 @@ function serializeNode(node, explicit, littleEndian, charset, directory) {
  * `padded` says whether a trailing pad byte was appended to reach an even length.
  */
 function encodeNodeValueBody(node, charset, littleEndian) {
-  // 3) Unchanged node with rawBytes — preserve verbatim!
-  if (node.status === 'unchanged' && node.rawBytes instanceof Uint8Array &&
-      (node.rawCharset === undefined || node.rawCharset === charset)) {
+  // 3) Unchanged node with rawBytes — preserve verbatim! Text whose bytes never decoded under the
+  // original SpecificCharacterSet is also kept verbatim when (0008,0005) changes: there is no faithful
+  // text to transcode, and rewriting the lossy display string would destroy the original bytes.
+  if (node.rawBytes instanceof Uint8Array && (keepsUndecodableRawText(node) || (node.status === 'unchanged' &&
+      (node.rawCharset === undefined || node.rawCharset === charset)))) {
     const body = node.rawBytes;
     if (body.length % 2 === 0) return { body, retainsEncodedVr: true };
     // Odd-length values from non-conformant files get the standard pad byte, as before; padding a
@@ -263,9 +265,6 @@ function encodeNodeValueBody(node, charset, littleEndian) {
   }
 
   // 6) String node
-  if (node.charsetError && node.rawBytes && node.rawCharset !== charset && node.value === node.originalValue) {
-    throw new Error(`Cannot transcode ${node.formattedTag}: text could not be decoded with its original SpecificCharacterSet.`);
-  }
   const rawStrBytes = encodeDicomString(node.value, node.vr, charset, node.tag || tagHex(node.group, node.element));
   const body = padEven(rawStrBytes, NULL_PAD_VRS.has(node.vr) ? 0x00 : 0x20);
   return { body, padded: body !== rawStrBytes };

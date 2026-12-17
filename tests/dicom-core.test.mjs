@@ -353,7 +353,10 @@ test('ISO 2022 switches G0/G1 repertoires and respects multibyte delimiter bytes
   assert.deepEqual(reopened.datasetNodes.slice(1).map((node) => node.value), ['Aé\\BА', 'A=日本^B']);
   const lossy = await parse(join(element('00080005', 'CS', 'ISO_IR 6'), element('00100010', 'PN', hex('c3 a9'))));
   Object.assign(lossy.datasetNodes[0], { value: 'ISO_IR 192', status: 'modified' });
-  await assert.rejects(writeDicomDocument(lossy), /could not be decoded/);
+  // Undecodable original bytes are not transcoded from their lossy display text; they are kept verbatim.
+  const kept = await parse(await writeDicomDocument(lossy));
+  assert.deepEqual(Buffer.from(kept.datasetNodes[1].rawBytes), hex('c3 a9'));
+  assert.deepEqual([kept.datasetNodes[1].value, kept.datasetNodes[1].charsetError], ['é', false]);
 });
 
 test('NUL-padded strings and non-conformant Korean ISO 2022 text decode like earlier releases', async () => {

@@ -1772,3 +1772,48 @@ test('PNG export uses the active document even when its preview is hidden or sti
     [name, new Uint8Array(await blob.arrayBuffer())[0]]
   ))), [['first.png', 10], ['second.png', 20], ['third.png', 30]]);
 });
+
+test('setting UTF-8 on a file without (0008,0005) keeps undecodable original text bytes across saves', async () => {
+  const text = (tag, vr, bytes) => {
+    const value = bytes.length % 2 ? Buffer.concat([bytes, Buffer.from(' ')]) : bytes;
+    const header = Buffer.alloc(8);
+    header.writeUInt16LE(tag >> 16, 0);
+    header.writeUInt16LE(tag & 0xffff, 2);
+    header.write(vr, 4, 'ascii');
+    header.writeUInt16LE(value.length, 6);
+    return Buffer.concat([header, value]);
+  };
+  const eucKrName = hex('c8 ab b1 e6 b5 bf'); // EUC-KR bytes for a Hangul name, with no charset declared
+  const utf8Id = Buffer.from('환자01', 'utf8');
+  const file = Buffer.concat([
+    fileMeta(),
+    text(0x00081030, 'LO', Buffer.from('STUDY')),
+    text(0x00100010, 'PN', eucKrName),
+    text(0x00100020, 'LO', utf8Id),
+  ]);
+  const store = new AppStore();
+  store.loadDocument(await parse(file));
+  const find = (tag) => store.doc.datasetNodes.find((node) => node.tag === tag);
+  const rawValue = (doc, tag) => doc.datasetNodes.find((node) => node.tag === tag).rawBytes;
+  assert.equal(find('00100010').charsetError, true);
+
+  const desc = find('00081030');
+  store.selectNode(desc.id);
+  store.updateNodeValue(desc.id, '두부 CT');
+  store.ensureUtf8Charset();
+  const revision = store.getDocumentRevision(store.doc);
+  const firstSave = await parse(await writeDicomDocument(store.doc));
+  assert.equal(firstSave.datasetNodes.find((node) => node.tag === '00080005').value, 'ISO_IR 192');
+  assert.equal(firstSave.datasetNodes.find((node) => node.tag === '00081030').value, '두부 CT');
+  assert.deepEqual(Buffer.from(rawValue(firstSave, '00100010')), eucKrName);
+  assert.equal(firstSave.datasetNodes.find((node) => node.tag === '00100020').value, '환자01');
+
+  // After saving, bytes that are valid in the new charset decode cleanly; the rest stay verbatim.
+  store.markSaved(store.doc, revision);
+  assert.deepEqual([find('00100020').value, find('00100020').charsetError], ['환자01', false]);
+  assert.equal(find('00100010').charsetError, true);
+  store.updateNodeValue(desc.id, '두부 CT 2');
+  const secondSave = await parse(await writeDicomDocument(store.doc));
+  assert.deepEqual(Buffer.from(rawValue(secondSave, '00100010')), eucKrName);
+  assert.equal(secondSave.datasetNodes.find((node) => node.tag === '00100020').value, '환자01');
+});

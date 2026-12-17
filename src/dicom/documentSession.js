@@ -5,6 +5,7 @@
 import { validateVrValue, BINARY_VRS } from './vrSpec.js';
 import { formatTag, tagHex, lookupTag } from './dictionary.js';
 import { genNodeId } from './parser.js';
+import { decodeDicomText, keepsUndecodableRawText } from './charset.js';
 import { isPhiNode, isPreservedUidNode, markAnonymizationSaved } from './anonymizer.js';
 
 export { isPreservedUidNode };
@@ -801,7 +802,17 @@ export class DicomDocumentSession {
         }
         // Clear stale original rawBytes on modified/added/re-encoded non-binary tags so subsequent saves & Hex stay accurate
         const charsetChanged = n.rawCharset !== undefined && n.rawCharset !== charset;
-        if ((n.status !== 'unchanged' || charsetChanged) && !n.isBinary && !n.isSequence) {
+        if (keepsUndecodableRawText(n)) {
+          // The writer kept these bytes verbatim. Under a newly declared charset they may now decode.
+          if (charsetChanged) {
+            const decoded = decodeDicomText(n.rawBytes, n.vr, charset, n.tag);
+            if (!decoded.charsetError) {
+              n.value = decoded.value;
+              n.charsetError = false;
+              n.rawCharset = charset;
+            }
+          }
+        } else if ((n.status !== 'unchanged' || charsetChanged) && !n.isBinary && !n.isSequence) {
           n.rawBytes = null;
           if (n.rawCharset !== undefined) n.rawCharset = charset;
         }

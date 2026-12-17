@@ -235,6 +235,18 @@ export function decodeDicomText(bytes, vr, specificCharacterSet, tag = '') {
   return { value, charsetError };
 }
 
+/**
+ * Whether a text element still carries original bytes that could not be decoded with its
+ * SpecificCharacterSet (e.g. EUC-KR or UTF-8 bytes in a file with no (0008,0005)) and has not been
+ * edited. Such bytes are written back unchanged even if the dataset's character set changes.
+ * @param {object} node
+ * @returns {boolean}
+ */
+export function keepsUndecodableRawText(node) {
+  return Boolean(node?.charsetError) && node.rawBytes instanceof Uint8Array && !node.isBinary &&
+    node.value === node.originalValue;
+}
+
 export function decodeDicomString(bytes, vr, specificCharacterSet, tag = '') {
   return decodeDicomText(bytes, vr, specificCharacterSet, tag).value;
 }
