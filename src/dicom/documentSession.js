@@ -138,6 +138,38 @@ export function countDocInvalid(doc) {
   return countMatchingNodes(doc, isInvalidNode);
 }
 
+/**
+ * Every element whose value fails its VR rules, in tree order, with the sequence path that leads to
+ * it so people can see exactly what a save would write.
+ * @param {object} doc
+ * @returns {Array<{ id: string, tag: string, keyword: string, vr: string, value: string, path: string, messages: string[] }>}
+ */
+export function listDocInvalid(doc) {
+  const out = [];
+  const walk = (nodes, path) => {
+    for (const node of nodes || []) {
+      if (isInvalidNode(node)) {
+        out.push({
+          id: node.id,
+          tag: node.formattedTag || formatTag(node.group, node.element),
+          keyword: node.keyword || '',
+          vr: node.vr || '',
+          value: String(node.value ?? ''),
+          path,
+          messages: node.validation.messages || [],
+        });
+      }
+      if (node.status === 'deleted') continue;
+      (node.items || []).forEach((item, i) => {
+        walk(item.children, `${path}${node.formattedTag || formatTag(node.group, node.element)}[${i + 1}] › `);
+      });
+    }
+  };
+  walk(doc?.metaNodes, '');
+  walk(doc?.datasetNodes, '');
+  return out;
+}
+
 function firstNodeId(doc) {
   return doc?.datasetNodes?.[0]?.id || doc?.metaNodes?.[0]?.id || null;
 }

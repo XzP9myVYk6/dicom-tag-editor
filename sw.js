@@ -59,6 +59,7 @@ const PRECACHE_URLS = [
   './src/ui/icons.js',
   './src/ui/inspector.js',
   './src/ui/modals.js',
+  './src/ui/notices.js',
   './src/ui/pixelPanel.js',
   './src/ui/popupMenu.js',
   './src/ui/treeView.js',

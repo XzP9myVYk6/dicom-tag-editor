@@ -91,7 +91,7 @@ All parsing, editing, VR validation, multi-file comparison, anonymization, pixel
 - `src/dicom/` — DOM-free DICOM core: Part 10/raw parser, byte-preserving writer with serialization landmarks, `DicomDocumentSession` (edits, undo/redo, save baseline), PS3.6 dictionary & VR specs, character set codec, de-identification/anonymizer, tag query & tree projection (`tagQuery.js`), QA checker, Structured Report parser, `dcmdump`/DICOM JSON formatters, pixel decoder/renderer, and `PixelViewportSession`.
 - `src/state/` — Workspace state store (`store.js`) and command/view-mode controller (`workspaceController.js`) managing open document sessions, active selection, view modes, shortcuts, and batch workflows.
 - `src/io/` — Local file I/O (`fileIo.js`) and platform adapter seam (`platformIo.js`) for file open, `.dcm.gz` decompression, direct overwrite, Save As, folder save, and ZIP export.
-- `src/ui/` — Vanilla ES module UI views (`treeView.js`, `inspector.js`, `pixelPanel.js`, `srView.js`, `rawView.js`, `compareView.js`, `fileTabs.js`, `fileList.js`, `modals.js`, `popupMenu.js`).
+- `src/ui/` — Vanilla ES module UI views (`treeView.js`, `inspector.js`, `pixelPanel.js`, `srView.js`, `rawView.js`, `compareView.js`, `fileTabs.js`, `fileList.js`, `modals.js`, `notices.js`, `popupMenu.js`).
 - `src/utils/` — Shared UI helpers (`uiHelpers.js`) and ZIP archive writer (`zipWriter.js`).
 - `src/main.js`, `src/i18n.js`, `src/styles.css`, `sw.js` — App bootstrap, EN/KO localization, dual-style CSS, and offline PWA Service Worker.
 - `index.html`, `ko/index.html`, `scripts/build-pages.mjs` — Static English (`/`) and Korean (`/ko/`) landing pages with bidirectional `hreflang` and localized metadata/JSON-LD, kept in sync by `node scripts/build-pages.mjs`.

@@ -15,6 +15,7 @@ import { CompareView } from './ui/compareView.js';
 import { RawView } from './ui/rawView.js';
 import { SrView } from './ui/srView.js';
 import { ModalManager } from './ui/modals.js';
+import { NoticeCenter } from './ui/notices.js';
 import { openPopupMenu, closePopupMenu } from './ui/popupMenu.js';
 import { icons, escapeHtml } from './ui/icons.js';
 import { t, getLang, setLang } from './i18n.js';
@@ -138,16 +139,32 @@ async function triggerPwaInstall() {
   return false;
 }
 
+const notices = new NoticeCenter(document);
+
+/**
+ * Errors and warnings need reading (and often copying), so they open a centered notice that stays
+ * until dismissed. Success and info messages stay as brief toasts; hovering one keeps it on screen.
+ */
 function showToast(message, type = 'info') {
+  if (type === 'error' || type === 'warn') {
+    notices.show(message, type);
+    return;
+  }
   const el = document.createElement('div');
   el.className = `toast toast-${type}`;
   el.textContent = message;
   toastContainer.appendChild(el);
-  setTimeout(() => {
+  let timer = 0;
+  const dismiss = () => {
     el.style.opacity = '0';
     el.style.transition = 'opacity 0.25s';
     setTimeout(() => el.remove(), 260);
-  }, 3200);
+  };
+  const arm = () => { timer = window.setTimeout(dismiss, 4500); };
+  el.addEventListener('mouseenter', () => clearTimeout(timer));
+  el.addEventListener('mouseleave', arm);
+  el.addEventListener('click', dismiss);
+  arm();
 }
 
 function applyLanguage() {

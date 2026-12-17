@@ -136,3 +136,50 @@ for (const [label, ts, file] of [
     expect(errors).toEqual([]);
   });
 }
+
+test('saving with VR violations lists each tag, value and rule before anything is written', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openSample(page);
+  const row = page.locator('#tree-body .tree-row[data-kind="tag"]', { hasText: '(0010,0030)' });
+  await row.locator('.col-val').dblclick();
+  await page.keyboard.press('Control+a');
+  await page.keyboard.type('19x0');
+  await page.keyboard.press('Enter');
+
+  await page.click('#btn-save-main');
+  const dialog = page.locator('[data-modal-kind="invalid-save"]');
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('(0010,0030)');
+  await expect(dialog).toContainText('PatientBirthDate');
+  await expect(dialog).toContainText('19x0');
+  expect(await dialog.locator('.invalid-msgs li').count()).toBeGreaterThan(0);
+
+  // Cancel writes nothing; "Go to tag" closes and selects the offending row.
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog).toHaveCount(0);
+  await page.locator('#tree-body .tree-row[data-kind="tag"]').first().click();
+  await page.click('#btn-save-main');
+  await page.locator('[data-invalid-jump]').first().click();
+  await expect(page.locator('#tree-body .tree-row.selected')).toContainText('(0010,0030)');
+});
+
+test('warnings open a notice that stays until dismissed and can be copied', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await openSample(page);
+  await page.keyboard.press('Control+k');
+  await page.fill('#cmd-palette-input', 'Add Tag');
+  await page.keyboard.press('Enter');
+  await page.fill('#add-tag-input', '0010,0010');
+  await page.click('#btn-confirm-add');
+
+  const notice = page.locator('dialog.notice-dialog[open]');
+  await expect(notice).toBeVisible();
+  await expect(notice).toContainText('(0010,0010)');
+  await page.waitForTimeout(5000); // toasts are gone by now; the notice must not be
+  await expect(notice).toBeVisible();
+  await notice.locator('[data-notice-copy]').click();
+  await expect(notice.locator('[data-notice-copy]')).toContainText('Copied');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toContain('(0010,0010)');
+  await page.keyboard.press('Escape');
+  await expect(notice).toHaveCount(0);
+});

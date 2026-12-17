@@ -3,7 +3,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { parseDicomBuffer } from '../src/dicom/parser.js';
-import { DICOMDIR_SOP_CLASS, DicomDocumentSession, countDocInvalid } from '../src/dicom/documentSession.js';
+import { DICOMDIR_SOP_CLASS, DicomDocumentSession, countDocInvalid, listDocInvalid } from '../src/dicom/documentSession.js';
 import { runDicomQaCheck } from '../src/dicom/qaChecker.js';
 import { generateSampleDicomBuffer } from '../src/dicom/sampleGenerator.js';
 import { writeDicomDocument } from '../src/dicom/writer.js';
@@ -1604,4 +1604,53 @@ test('revealNode expands only the section and ancestors of a nested tag', async 
 
   store.revealNode('missing-node');
   assert.equal(treeEvents, 1);
+});
+
+test('save lists each VR violation with its sequence path and only writes after "Save anyway"', async (t) => {
+  const store = new AppStore();
+  store.loadDocument(await parseDicomBuffer(await generateSampleDicomBuffer(), 'invalid.dcm'));
+  const sq = store.doc.datasetNodes.find((n) => n.tag === '00081115');
+  const nested = sq.items[0].children.find((n) => n.vr === 'UI');
+  const birth = store.doc.datasetNodes.find((n) => n.tag === '00100030');
+  store.updateNodeValue(birth.id, '19x0');
+  store.updateNodeValue(nested.id, 'not a uid');
+
+  const issues = listDocInvalid(store.doc);
+  assert.deepEqual(issues.map((i) => [i.path, i.tag, i.value]), [
+    ['(0008,1115)[1] › ', nested.formattedTag, 'not a uid'],
+    ['', '(0010,0030)', '19x0'],
+  ]);
+  assert.ok(issues.every((i) => i.messages.length > 0));
+
+  const asked = [];
+  let answer = false;
+  let pickerCalls = 0;
+  const fakeWin = {
+    isSecureContext: true,
+    confirm: () => { throw new Error('the count-only confirm must not be used'); },
+    showSaveFilePicker: async () => { pickerCalls++; const err = new Error('cancel'); err.name = 'AbortError'; throw err; },
+    addEventListener() {},
+  };
+  const prevWin = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: fakeWin });
+  t.after(() => {
+    if (prevWin) Object.defineProperty(globalThis, 'window', prevWin);
+    else delete globalThis.window;
+  });
+  const fileIo = createFileIoController({
+    store,
+    modals: { openFileError() {}, confirmInvalidSave: async (groups) => { asked.push(groups); return answer; } },
+    fileInput: { addEventListener() {} },
+    dragOverlay: { classList: { add() {}, remove() {} } },
+    showToast() {},
+  });
+
+  await fileIo.saveDocumentAs();
+  assert.equal(asked.length, 1);
+  assert.deepEqual(asked[0].map((g) => [g.fileName, g.active, g.issues.length]), [['invalid.dcm', true, 2]]);
+  assert.equal(pickerCalls, 0);
+
+  answer = true;
+  await fileIo.saveDocumentAs();
+  assert.equal(pickerCalls, 1);
 });

@@ -73,6 +73,8 @@ export class ModalManager {
 
     document.addEventListener('focusin', (e) => {
       if (this.root.classList.contains('hidden') || this.root.contains(e.target)) return;
+      // A notice <dialog> stacked above this modal owns focus until it is dismissed.
+      if (typeof e.target?.closest === 'function' && e.target.closest('dialog[open]')) return;
       this._focusDialog();
     });
   }
@@ -103,6 +105,9 @@ export class ModalManager {
   }
 
   close() {
+    const onClose = this._onClose;
+    this._onClose = null;
+    onClose?.();
     this._backdropMouseDown = false;
     const prev = this._previousFocus;
     this._previousFocus = null;
@@ -111,6 +116,105 @@ export class ModalManager {
     if (prev && prev.isConnected) {
       prev.focus?.({ preventScroll: true });
     }
+  }
+
+  /**
+   * Show every VR rule violation a save would write and let the user decide. Resolves true only for
+   * "Save anyway"; closing, Esc, Cancel or jumping to a tag resolve false.
+   * @param {Array<{ fileName: string, active: boolean, issues: ReturnType<typeof import('../dicom/documentSession.js').listDocInvalid> }>} groups
+   * @returns {Promise<boolean>}
+   */
+  confirmInvalidSave(groups) {
+    const files = groups.filter((g) => g.issues.length > 0);
+    const total = files.reduce((sum, g) => sum + g.issues.length, 0);
+    const MAX_ROWS = 200;
+    const valueText = (issue) => (issue.value === '' ? t('invalidEmptyValue') : issue.value);
+    const reportLines = [];
+    let shown = 0;
+    const groupsHtml = files.map((group) => {
+      reportLines.push(`=== ${group.fileName} ===`);
+      const rows = [];
+      for (const issue of group.issues) {
+        const msg = issue.messages.join(' / ');
+        reportLines.push(`${issue.path}${issue.tag} ${issue.keyword} ${issue.vr} "${issue.value}": ${msg}`);
+        if (shown >= MAX_ROWS) continue;
+        shown++;
+        const shortValue = valueText(issue);
+        rows.push(`
+          <div class="invalid-row">
+            <div class="invalid-row-head">
+              <span class="mono invalid-tag">${escapeHtml(issue.path)}${escapeHtml(issue.tag)}</span>
+              <span class="invalid-kw">${escapeHtml(issue.keyword)}</span>
+              <span class="mono small muted">${escapeHtml(issue.vr)}</span>
+              ${group.active ? `<button type="button" class="btn btn-xs invalid-jump" data-invalid-jump="${escapeHtml(issue.id)}">${escapeHtml(t('invalidSaveJump'))}</button>` : ''}
+            </div>
+            <div class="invalid-value mono" title="${escapeHtml(issue.value)}">${escapeHtml(shortValue.length > 160 ? `${shortValue.slice(0, 160)}…` : shortValue)}</div>
+            <ul class="invalid-msgs">${issue.messages.map((m) => `<li>${escapeHtml(m)}</li>`).join('')}</ul>
+          </div>
+        `);
+      }
+      reportLines.push('');
+      return `
+        <section class="invalid-group">
+          ${files.length > 1 || !group.active ? `<div class="invalid-file">${escapeHtml(group.fileName)} <span class="muted small">${group.issues.length}</span></div>` : ''}
+          ${rows.join('')}
+        </section>
+      `;
+    }).join('');
+    const more = total - shown;
+    const subtitle = files.length > 1 ? t('invalidSaveBatchSubtitle', { files: files.length }) : t('invalidSaveSubtitle');
+
+    // A second request supersedes a pending one, which counts as a cancel.
+    this._onClose?.();
+    this._onClose = null;
+    this.root.innerHTML = `
+      <div class="modal-card modal-lg" role="alertdialog" aria-modal="true" aria-labelledby="invalid-save-title" data-modal-kind="invalid-save">
+        <div class="modal-header">
+          <div class="modal-err-header">
+            <span class="modal-err-icon">${icons.alertCircle(18)}</span>
+            <div>
+              <h3 id="invalid-save-title">${escapeHtml(t('invalidSaveTitle', { count: total }))}</h3>
+              <div class="muted small">${escapeHtml(subtitle)}</div>
+            </div>
+          </div>
+          <button class="btn-icon" data-modal-close aria-label="${escapeHtml(t('modalClose'))}">${icons.x(18)}</button>
+        </div>
+        <div class="modal-body modal-scroll invalid-list">
+          ${groupsHtml}
+          ${more > 0 ? `<div class="muted small invalid-more">${escapeHtml(t('invalidSaveMore', { count: more }))}</div>` : ''}
+        </div>
+        <div class="modal-footer modal-footer-between">
+          <button type="button" class="btn btn-sm" id="btn-copy-invalid">${icons.copy(14)} <span>${escapeHtml(t('noticeCopy'))}</span></button>
+          <div class="anon-footer-btns">
+            <button type="button" class="btn btn-danger-ghost" id="btn-invalid-save">${escapeHtml(t('invalidSaveConfirm'))}</button>
+            <button type="button" class="btn btn-primary" data-modal-close>${escapeHtml(t('modalCancel'))}</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    return new Promise((resolve) => {
+      let answer = false;
+      this._onClose = () => resolve(answer);
+      this._showModal(this.root.querySelector('.modal-footer [data-modal-close]'));
+      this.root.querySelector('#btn-invalid-save')?.addEventListener('click', () => {
+        answer = true;
+        this.close();
+      });
+      this.root.querySelectorAll('[data-invalid-jump]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const id = btn.getAttribute('data-invalid-jump');
+          this.close();
+          this.callbacks.onJumpToNode?.(id);
+        });
+      });
+      const copyBtn = this.root.querySelector('#btn-copy-invalid');
+      copyBtn?.addEventListener('click', async () => {
+        if (await copyTextToClipboard(reportLines.join('\n').trim())) {
+          copyBtn.querySelector('span').textContent = t('noticeCopied');
+        }
+      });
+    });
   }
 
   isSettingsOpen() {

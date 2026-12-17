@@ -15,7 +15,7 @@
 import { parseDicomBuffer } from '../dicom/parser.js';
 import { writeDicomDocument } from '../dicom/writer.js';
 import { generateSampleDicomBuffer } from '../dicom/sampleGenerator.js';
-import { countDocChanges, countDocInvalid } from '../dicom/documentSession.js';
+import { countDocChanges, countDocInvalid, listDocInvalid } from '../dicom/documentSession.js';
 import { buildZipArchive } from '../utils/zipWriter.js';
 import { stripDicomBaseName } from '../utils/uiHelpers.js';
 import { createBrowserIoAdapter, fileToItem } from './platformIo.js';
@@ -101,7 +101,7 @@ export const SAVE_PICKER_TYPES = [
  * Create the local file I/O controller bound to the app store and a platform adapter.
  * @param {{
  *   store: import('../state/store.js').AppStore,
- *   modals: { openFileError: (failures: Array<any>) => void },
+ *   modals: { openFileError: (failures: Array<any>) => void, confirmInvalidSave?: (groups: Array<object>) => Promise<boolean> },
  *   fileInput?: HTMLInputElement,
  *   dragOverlay?: HTMLElement,
  *   platform?: import('./platformIo.js').PlatformIoPort,
@@ -113,29 +113,32 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
   const confirm = (message) => io.confirm(message);
   let fileInputAppendMode = true;
 
-  function confirmInvalidBeforeSave(doc) {
+  // The modal lists each violation (tag, value, rule); hosts without it fall back to a count-only confirm.
+  async function confirmInvalidBeforeSave(doc) {
     const invalid = countDocInvalid(doc);
-    if (invalid > 0) {
-      return confirm(t('confirmInvalidSave', { count: invalid }));
+    if (invalid === 0) return true;
+    if (typeof modals?.confirmInvalidSave === 'function') {
+      const active = store.getActiveEntry()?.doc === doc;
+      return modals.confirmInvalidSave([{ fileName: doc.fileName || '', active, issues: listDocInvalid(doc) }]);
     }
-    return true;
+    return confirm(t('confirmInvalidSave', { count: invalid }));
   }
 
-  function confirmInvalidBeforeBatchSave(entries) {
+  async function confirmInvalidBeforeBatchSave(entries) {
     let totalInvalid = 0;
-    let affectedFiles = 0;
+    const groups = [];
+    const activeDoc = store.getActiveEntry()?.doc;
     for (const entry of entries || []) {
       if (!entry?.doc) continue;
       const c = countDocInvalid(entry.doc);
       if (c > 0) {
         totalInvalid += c;
-        affectedFiles++;
+        groups.push({ fileName: entry.name, active: entry.doc === activeDoc, issues: listDocInvalid(entry.doc) });
       }
     }
-    if (totalInvalid > 0) {
-      return confirm(t('confirmInvalidBatchSave', { count: totalInvalid, files: affectedFiles }));
-    }
-    return true;
+    if (totalInvalid === 0) return true;
+    if (typeof modals?.confirmInvalidSave === 'function') return modals.confirmInvalidSave(groups);
+    return confirm(t('confirmInvalidBatchSave', { count: totalInvalid, files: groups.length }));
   }
 
   // Single busy source of truth: store.runBusy() locks edits, closes and other saves while it runs.
@@ -337,7 +340,9 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
       }
     }
     const { doc, name, fileHandle } = entry;
-    if (!doc || !store.files.includes(entry) || store.isBusy || !confirmInvalidBeforeSave(doc)) return;
+    if (!doc || !store.files.includes(entry) || store.isBusy || !(await confirmInvalidBeforeSave(doc))) return;
+    // The confirmation is asynchronous: the file may have been closed or another save started meanwhile.
+    if (!store.files.includes(entry) || store.isBusy) return;
     const baseName = stripDicomBaseName(name);
     const suggestedName = `${baseName}_edited.dcm`;
 
@@ -389,7 +394,7 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
     if (!io.canPickDirectory()) return;
     const files = store.files.slice();
     if (files.length === 0) return;
-    if (!confirmInvalidBeforeBatchSave(files)) return;
+    if (!(await confirmInvalidBeforeBatchSave(files)) || store.isBusy) return;
 
     return runSave(async () => {
       const dirHandle = await io.pickDirectory({ mode: 'readwrite' });
@@ -430,7 +435,7 @@ export function createFileIoController({ store, modals, fileInput, dragOverlay, 
   async function saveAllAsZip() {
     const files = store.files.slice();
     if (files.length === 0) return;
-    if (!confirmInvalidBeforeBatchSave(files)) return;
+    if (!(await confirmInvalidBeforeBatchSave(files)) || store.isBusy) return;
 
     return runSave(async () => {
       const zipEntries = [];

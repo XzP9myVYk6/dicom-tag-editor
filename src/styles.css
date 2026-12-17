@@ -2934,7 +2934,130 @@ kbd {
   font-weight: 500;
   max-width: 360px;
   animation: toastIn 0.18s ease-out;
+  pointer-events: auto; /* hover keeps it on screen, click dismisses */
+  cursor: pointer;
 }
+
+/* Notice popup (errors / warnings that need reading) */
+.notice-dialog {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  width: min(560px, calc(100vw - 32px));
+  max-height: 80vh;
+  overflow: visible;
+}
+.notice-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.58);
+  backdrop-filter: blur(2px);
+}
+.notice-card {
+  display: flex;
+  flex-direction: column;
+  max-height: 80vh;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-top: 4px solid var(--st-err-color);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+}
+.notice-dialog[data-type="warn"] .notice-card { border-top-color: var(--st-mod-color); }
+.notice-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 18px 10px;
+}
+.notice-header h3 { margin: 0; font-size: 15px; }
+.notice-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  flex-shrink: 0;
+  background: var(--st-err-bg);
+  color: var(--st-err-color);
+}
+.notice-dialog[data-type="warn"] .notice-icon { background: var(--st-mod-bg); color: var(--st-mod-color); }
+.notice-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 18px 14px;
+  overflow-y: auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.notice-item {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--st-err-color);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.notice-item-warn { border-left-color: var(--st-mod-color); }
+.notice-footer {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+/* Save confirmation listing VR rule violations */
+.invalid-group + .invalid-group { margin-top: 14px; }
+.invalid-file {
+  font-weight: 600;
+  font-size: 12.5px;
+  margin-bottom: 6px;
+  overflow-wrap: anywhere;
+}
+.invalid-row {
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--st-err-color);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  margin-bottom: 8px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.invalid-row-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 12.5px;
+}
+.invalid-tag { font-weight: 600; overflow-wrap: anywhere; }
+.invalid-kw { color: var(--text-secondary); }
+.invalid-jump { margin-left: auto; }
+.invalid-value {
+  margin-top: 5px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.invalid-msgs {
+  margin: 5px 0 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  color: var(--st-err-color);
+}
+.invalid-more { margin-top: 6px; }
 .toast-ok { border-left: 4px solid var(--st-add-color); }
 .toast-warn { border-left: 4px solid var(--st-mod-color); }
 .toast-error { border-left: 4px solid var(--st-err-color); }
@@ -4829,6 +4952,7 @@ kbd {
 
 /* Modals, Context Menu, Toasts & Welcome */
 :root[data-ui="raw"] .modal-card,
+:root[data-ui="raw"] .notice-card,
 :root[data-ui="raw"] .ctx-menu,
 :root[data-ui="raw"] .toast {
   border: 1px solid var(--border-strong);
