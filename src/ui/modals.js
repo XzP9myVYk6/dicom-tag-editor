@@ -697,11 +697,15 @@ ${tagPickerFieldsHtml('add', vrOptions, '(0010,4000)')}
         : item.tag
           ? `<span class="mono small muted">${escapeHtml(item.tag)}</span>`
           : '';
+      const convertHtml = item.code === 'qaCharsetGuessed'
+        ? `<button type="button" class="btn btn-xs btn-primary" data-qa-convert-utf8>${escapeHtml(t('qaConvertUtf8Btn'))}</button>`
+        : '';
       return `
         <div class="qa-issue-row">
           <span class="status-pill ${sevCls}">${escapeHtml(sevLbl)}</span>
           <span class="qa-issue-msg">${escapeHtml(msg)}</span>
           ${jumpHtml}
+          ${convertHtml}
         </div>
       `;
     };
@@ -744,6 +748,11 @@ ${tagPickerFieldsHtml('add', vrOptions, '(0010,4000)')}
         this.close();
         this.callbacks.onJumpToNode?.(id);
       });
+    });
+    this.root.querySelector('[data-qa-convert-utf8]')?.addEventListener('click', () => {
+      const count = this.store.convertGuessedCharsetToUtf8();
+      if (count) this.callbacks.onToast?.(t('toastConvertedUtf8', { count }), 'ok');
+      this.openQaCheck();
     });
     this.root.querySelector('#btn-qa-filter-phi')?.addEventListener('click', () => {
       this.close();
@@ -1047,6 +1056,15 @@ ${tagPickerFieldsHtml('batch', vrOptions, '(0008,1030)')}
           </div>
 
           <div class="setting-row">
+            <label class="setting-label" for="set-undeclared-charset">${escapeHtml(t('settingsUndeclaredLabel'))}</label>
+            <select class="input" id="set-undeclared-charset">
+              ${[['auto', 'settingsUndeclaredAuto'], ['euc-kr', 'settingsUndeclaredEucKr'], ['latin1', 'settingsUndeclaredLatin1'], ['none', 'settingsUndeclaredNone']]
+                .map(([value, key]) => `<option value="${value}"${this.store.undeclaredCharsetMode === value ? ' selected' : ''}>${escapeHtml(t(key))}</option>`).join('')}
+            </select>
+            <div class="setting-pwa-note">${escapeHtml(t('settingsUndeclaredNote'))}</div>
+          </div>
+
+          <div class="setting-row">
             <label class="setting-label">${escapeHtml(t('settingsAppLabel'))}</label>
             ${pwaBodyHtml}
             <div class="setting-pwa-note">${escapeHtml(t('settingsFileAssocNote'))}</div>
@@ -1087,6 +1105,11 @@ ${tagPickerFieldsHtml('batch', vrOptions, '(0008,1030)')}
       const accepted = await this.callbacks.onInstallPwa?.();
       if (accepted) this.close();
       else this.openSettings();
+    });
+
+    this.root.querySelector('#set-undeclared-charset')?.addEventListener('change', (e) => {
+      const skipped = this.store.setUndeclaredCharsetMode(/** @type {HTMLSelectElement} */ (e.target).value);
+      if (skipped) this.callbacks.onToast?.(t('toastUndeclaredSkipped', { count: skipped }), 'info');
     });
 
     this.root.querySelectorAll('[data-set-lang]').forEach((btn) => {

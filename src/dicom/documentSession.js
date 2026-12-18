@@ -743,6 +743,97 @@ export class DicomDocumentSession {
     });
   }
 
+  /**
+   * Untouched main-dataset text shown through a guessed character set (no (0008,0005) declared);
+   * these values still hold their original bytes.
+   * @returns {object[]}
+   */
+  listGuessedCharsetNodes() {
+    const out = [];
+    const walk = (list) => {
+      for (const node of list || []) {
+        if (node.status === 'deleted') continue;
+        if (node.guessedCharset && keepsUndecodableRawText(node)) out.push(node);
+        for (const item of node.items || []) walk(item.children);
+      }
+    };
+    walk(this.doc?.datasetNodes);
+    return out;
+  }
+
+  /**
+   * Accept the guessed character set: declare ISO_IR 192 and re-encode every guessed value as UTF-8
+   * on the next save. One undo step.
+   * @returns {number} how many values will be re-encoded
+   */
+  convertGuessedCharsetToUtf8() {
+    const nodes = this.listGuessedCharsetNodes();
+    if (nodes.length === 0) return 0;
+    const before = this.undoStack.length;
+    const selectedId = this.selectedId;
+    // Resolve (0008,0005) from a guessed node: it has no charset of its own, so the root one is used.
+    this.selectedId = nodes[0].id;
+    this.ensureUtf8Charset();
+    this.selectedId = selectedId;
+    const saved = nodes.map((node) => ({ node, status: node.status, guessedCharset: node.guessedCharset }));
+    const convert = {
+      label: 'Convert to UTF-8',
+      redo: () => {
+        for (const { node } of saved) {
+          node.charsetError = false;
+          delete node.guessedCharset;
+          node.status = 'modified'; // the value stays; its bytes are rewritten as UTF-8
+        }
+      },
+      undo: () => {
+        for (const { node, status, guessedCharset } of saved) {
+          node.charsetError = true;
+          node.guessedCharset = guessedCharset;
+          node.status = status;
+        }
+      },
+    };
+    this._executeCommand(convert);
+    if (this.undoStack.length - before === 2) {
+      const [charsetCmd, convertCmd] = this.undoStack.splice(-2, 2);
+      this.undoStack.push({
+        label: convert.label,
+        redo: () => { charsetCmd.redo(); convertCmd.redo(); },
+        undo: () => { convertCmd.undo(); charsetCmd.undo(); },
+      });
+    }
+    return nodes.length;
+  }
+
+  /**
+   * Re-run undeclared-charset decoding after the interpretation setting changed. Only documents with
+   * no undo/redo history are updated: history entries capture the values shown when they were made.
+   * @returns {{ changed: number, skipped: boolean }}
+   */
+  redecodeUndeclaredText() {
+    if (!this.doc) return { changed: 0, skipped: false };
+    if (this.undoStack.length || this.redoStack.length) return { changed: 0, skipped: true };
+    let changed = 0;
+    const walk = (list) => {
+      for (const node of list || []) {
+        for (const item of node.items || []) walk(item.children);
+        if (node.status !== 'unchanged' || node.rawCharset === undefined || !keepsUndecodableRawText(node)) continue;
+        const decoded = decodeDicomText(node.rawBytes, node.vr, node.rawCharset, node.tag);
+        if (decoded.value === node.value && decoded.guessedCharset === node.guessedCharset) continue;
+        node.value = decoded.value;
+        node.originalValue = decoded.value;
+        node.charsetError = decoded.charsetError;
+        if (decoded.guessedCharset) node.guessedCharset = decoded.guessedCharset;
+        else delete node.guessedCharset;
+        node.validation = validateVrValue(node.vr, node.value, node.tag);
+        changed++;
+      }
+    };
+    walk(this.doc.metaNodes);
+    walk(this.doc.datasetNodes);
+    return { changed, skipped: false };
+  }
+
   ensureUtf8Charset() {
     if (!this.doc) return;
     const info = this.findNodeInfo(this.selectedId);
@@ -842,6 +933,7 @@ export class DicomDocumentSession {
               n.value = decoded.value;
               n.charsetError = false;
               n.rawCharset = charset;
+              delete n.guessedCharset;
             }
           }
         } else if ((n.status !== 'unchanged' || charsetChanged) && !n.isBinary && !n.isSequence) {

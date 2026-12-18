@@ -35,6 +35,7 @@ All parsing, editing, VR validation, multi-file comparison, anonymization, pixel
   - Displays **DICOM PS3.5 VR specifications** (category, max/fixed length, even padding byte, VM allowance, format guide) with live validation
   - Structured **`PN` (Person Name)** component editor (`Alphabetic` / `Ideographic` groups), multi-value (`VM > 1`) list editor, `DA`/`TM` quick date/time helpers, one-click standard `2.25.*` UID generator, and automatic `ISO_IR 192` (UTF-8) charset helper
   - **Character Set (`SpecificCharacterSet`) Saving Scope:** Supports writing default ASCII, Latin-1 (`ISO_IR 100`), and UTF-8 (`ISO_IR 192`) encodings; editing non-ASCII text in other legacy character sets (such as `ISO 2022 IR 149`) requires switching `(0008,0005) SpecificCharacterSet` to UTF-8 (`ISO_IR 192`) first
+  - **Files Without a Declared Character Set:** Non-ASCII text in files that omit `(0008,0005)` is shown through a guess (Auto: strict UTF-8, then strict EUC-KR; or a fixed EUC-KR / Latin-1 / no-guess setting in Settings). Guessed values keep their original bytes on save until you choose **Convert to UTF-8** in the Inspector or QA check, which sets `ISO_IR 192` and re-encodes them in one undo step
   - Expandable **`Raw Bytes (Hex)`** dump on every tag to inspect character encodings and padding bytes
 - **VS Code-Style Multi-File Tabs & Collapsible Explorer**
   - Open multiple `.dcm` files or **drag & drop an entire directory** (with lazy parsing and independent per-file Undo/Redo stacks)

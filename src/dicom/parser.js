@@ -719,13 +719,14 @@ function parseDatasetRange(bytes, view, startOffset, endOffset, opts) {
     const rawCharset = usesSpecificCharacterSet(vr, hex) ? charset : undefined;
     let decodedValue = '';
     let charsetError = false;
+    let guessedCharset;
 
     if (isBinary) {
       decodedValue = `[Binary ${vr}: ${formatByteSize(rawBytes.length)}]`;
     } else if (NUMERIC_VRS.has(vr) || vr === 'AT') {
       decodedValue = decodeBinaryNumeric(rawBytes, vr, littleEndian, hex);
     } else {
-      ({ value: decodedValue, charsetError } = decodeDicomText(rawBytes, vr, charset, hex));
+      ({ value: decodedValue, charsetError, guessedCharset } = decodeDicomText(rawBytes, vr, charset, hex));
     }
 
     // Track SpecificCharacterSet for subsequent tags in this dataset
@@ -775,6 +776,7 @@ function parseDatasetRange(bytes, view, startOffset, endOffset, opts) {
       rawBytes,
       rawCharset,
       charsetError,
+      ...(guessedCharset ? { guessedCharset } : {}),
       floatEncoding: vr === 'FL' || vr === 'FD' ? { rawBytes, originalValue: decodedValue } : undefined,
       originalValue: decodedValue,
       value: decodedValue,

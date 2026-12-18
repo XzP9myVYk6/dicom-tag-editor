@@ -203,6 +203,76 @@ function lenientDecode(slice, encoding, terms) {
   }
 }
 
+/**
+ * How text with non-ASCII bytes is shown when the dataset declares no extended character set
+ * (no (0008,0005), or only ISO_IR 6). Such files are non-conformant but common: many devices write
+ * console or HIS text in a local encoding without declaring it.
+ *  - 'auto': strict UTF-8, else strict EUC-KR (KS X 1001 pairs that decode to Hangul/Hanja), else none
+ *  - 'euc-kr' / 'latin1': strict UTF-8, else read the bytes in that encoding
+ *  - 'none': no guess (the bytes are shown as undecodable)
+ * A guess only changes what is displayed; untouched values keep their original bytes on save.
+ */
+export const UNDECLARED_CHARSET_MODES = ['auto', 'euc-kr', 'latin1', 'none'];
+export const GUESSED_CHARSET_LABELS = { 'utf-8': 'UTF-8', 'euc-kr': 'EUC-KR', latin1: 'Latin-1' };
+let undeclaredCharsetMode = 'auto';
+
+export function getUndeclaredCharsetMode() {
+  return undeclaredCharsetMode;
+}
+
+export function setUndeclaredCharsetMode(mode) {
+  if (UNDECLARED_CHARSET_MODES.includes(mode)) undeclaredCharsetMode = mode;
+}
+
+// Only the KS X 1001 (EUC-KR proper) code space: both bytes 0xA1-0xFE. The CP949/UHC extension is
+// excluded because it also accepts Latin-1 letters followed by ASCII (e.g. "é" + "t").
+function isKsX1001Shaped(bytes) {
+  let pairs = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    const byte = bytes[i];
+    if (byte < 0x80) continue;
+    const trail = bytes[i + 1];
+    if (byte < 0xa1 || byte > 0xfe || trail === undefined || trail < 0xa1 || trail > 0xfe) return false;
+    pairs++;
+    i++;
+  }
+  return pairs > 0;
+}
+
+// Hangul syllables and compatibility jamo, CJK ideographs (Hanja), fullwidth forms and the common
+// KS X 1001 punctuation; anything else from a "Korean" decode suggests the bytes were not EUC-KR.
+const KOREAN_TEXT = /^[\x00-\x7f\u3000-\u303f\u3131-\u318e\uac00-\ud7a3\u4e00-\u9fff\uf900-\ufaff\uff01-\uff5e\u00b7]*$/u;
+
+function guessUndeclaredText(slice, vr) {
+  const mode = undeclaredCharsetMode;
+  if (mode === 'none') return null;
+  const tryDecode = (encoding, fatal) => {
+    try {
+      const value = fatal ? decode(slice, encoding) : new TextDecoder(encoding, { ignoreBOM: true }).decode(slice);
+      return hasInvalidControls(value, vr) ? null : value;
+    } catch {
+      return null;
+    }
+  };
+  // Valid UTF-8 is unambiguous in practice (legacy multibyte text almost never forms it), so it wins
+  // in every mode; the chosen encoding is the fallback for everything else.
+  const utf8 = tryDecode('utf-8', true);
+  if (utf8 !== null) return { value: utf8, charset: 'utf-8' };
+  if (mode === 'euc-kr' || mode === 'latin1') {
+    const value = tryDecode(mode === 'latin1' ? 'windows-1252' : 'euc-kr', false);
+    return value === null ? null : { value, charset: mode };
+  }
+  if (isKsX1001Shaped(slice)) {
+    const korean = tryDecode('euc-kr', true);
+    if (korean !== null && KOREAN_TEXT.test(korean)) return { value: korean, charset: 'euc-kr' };
+  }
+  return null;
+}
+
+/**
+ * @returns {{ value: string, charsetError: boolean, guessedCharset?: string }} `guessedCharset` is set
+ *   when undeclared non-ASCII text was shown through a guess ('utf-8', 'euc-kr' or 'latin1').
+ */
 export function decodeDicomText(bytes, vr, specificCharacterSet, tag = '') {
   if (!bytes?.length) return { value: '', charsetError: false };
   // Trailing NULs are UI padding per PS3.5, but many writers also NUL-pad other string VRs.
@@ -230,6 +300,13 @@ export function decodeDicomText(bytes, vr, specificCharacterSet, tag = '') {
   } catch {
     charsetError = true;
     value = lenientDecode(slice, encoding, terms);
+    if (encoding === ASCII && terms[0] !== undefined && usesSpecificCharacterSet(vr, tag)) {
+      const guess = guessUndeclaredText(slice, vr);
+      if (guess) {
+        value = FREE_TEXT_VRS.has(vr) ? guess.value : guess.value.replace(/ +$/, '');
+        return { value, charsetError, guessedCharset: guess.charset };
+      }
+    }
   }
   if (!FREE_TEXT_VRS.has(vr)) value = value.replace(/ +$/, '');
   return { value, charsetError };

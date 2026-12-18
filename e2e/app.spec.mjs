@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from '@playwright/test';
-import { encapsulatedFile, largeFunctionalGroupsFile } from './dicomFixtures.mjs';
+import { encapsulatedFile, largeFunctionalGroupsFile, undeclaredEucKrFile } from './dicomFixtures.mjs';
 
 const SAME_ORIGIN = new Set(['127.0.0.1', 'localhost']);
 
@@ -182,4 +182,24 @@ test('warnings open a notice that stays until dismissed and can be copied', asyn
   expect(await page.evaluate(() => navigator.clipboard.readText())).toContain('(0010,0010)');
   await page.keyboard.press('Escape');
   await expect(notice).toHaveCount(0);
+});
+
+test('EUC-KR text without a declared charset is shown as Hangul and can be converted to UTF-8', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openFile(page, 'undeclared-euckr.dcm', undeclaredEucKrFile());
+  const row = page.locator('#tree-body .tree-row[data-kind="tag"]', { hasText: '(0010,0010)' });
+  await expect(row).toContainText('홍^길동');
+  await row.click();
+  const guessed = page.locator('[data-charset-guessed="euc-kr"]');
+  await expect(guessed).toContainText('EUC-KR');
+  await guessed.locator('[data-action="convert-utf8"]').click();
+  await expect(page.locator('#tree-body .tree-row[data-kind="tag"]', { hasText: '(0008,0005)' })).toContainText('ISO_IR 192');
+  await expect(page.locator('[data-charset-guessed]')).toHaveCount(0);
+
+  // The setting changes how the same bytes read (files with history are skipped, so reopen).
+  await page.keyboard.press('Control+,');
+  await page.selectOption('#set-undeclared-charset', 'none');
+  await page.keyboard.press('Escape');
+  await openFile(page, 'undeclared-euckr-2.dcm', undeclaredEucKrFile());
+  await expect(page.locator('#tree-body .tree-row[data-kind="tag"]', { hasText: '(0010,0010)' })).not.toContainText('홍');
 });

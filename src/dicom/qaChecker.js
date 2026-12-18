@@ -4,7 +4,7 @@
  * without triggering flat-dataset false positives on nested macro/conditional tags.
  */
 
-import { dicomStringEncodingError } from './charset.js';
+import { GUESSED_CHARSET_LABELS, dicomStringEncodingError } from './charset.js';
 import { DICOMDIR_SOP_CLASS, getSopClassUid, getSopInstanceUid, isActivePhiNode } from './documentSession.js';
 import { isSrDocument } from './srParser.js';
 import { NUMERIC_VRS, validateVrValue } from './vrSpec.js';
@@ -52,6 +52,9 @@ export function runDicomQaCheck(doc) {
   let charsetIssueCount = 0;
   /** @type {{ id: string, charset: string } | null} */
   let firstCharsetIssue = null;
+  let guessedCount = 0;
+  let firstGuessedId = null;
+  const guessedCharsets = new Set();
 
   const walk = (nodes, inheritedCharset) => {
     const csNode = findActive(nodes, '00080005');
@@ -79,9 +82,15 @@ export function runDicomQaCheck(doc) {
         if (!NUMERIC_VRS.has(n.vr) && n.vr !== 'AT') {
           const charsetChanged = n.rawCharset !== undefined && n.rawCharset !== charset;
           const usesOriginalText = n.status === 'unchanged' || n.value === n.originalValue;
-          const charsetIssue = (usesOriginalText && n.rawBytes && n.charsetError) ||
+          const undecodable = usesOriginalText && n.rawBytes && n.charsetError;
+          const charsetIssue = undecodable ||
             ((n.status !== 'unchanged' || charsetChanged) && dicomStringEncodingError(n.value, n.vr, charset, n.tag));
-          if (charsetIssue) {
+          if (undecodable && n.guessedCharset) {
+            // Undeclared text shown through a guess gets its own warning with a one-click fix.
+            guessedCount++;
+            firstGuessedId ??= n.id;
+            guessedCharsets.add(GUESSED_CHARSET_LABELS[n.guessedCharset] || n.guessedCharset);
+          } else if (charsetIssue) {
             charsetIssueCount++;
             firstCharsetIssue ??= { id: n.id, charset };
           }
@@ -96,6 +105,15 @@ export function runDicomQaCheck(doc) {
   walk(main, '');
   checkedRules += 2;
 
+  if (guessedCount > 0) {
+    warnings.push({
+      code: 'qaCharsetGuessed',
+      severity: 'warning',
+      tag: '(0008,0005)',
+      nodeId: firstGuessedId,
+      params: { count: guessedCount, charset: [...guessedCharsets].join(', ') },
+    });
+  }
   if (charsetIssueCount > 0) {
     warnings.push({
       code: 'qaCharsetMismatch',

@@ -19,6 +19,7 @@ import {
   previewAnonymization,
 } from '../dicom/anonymizer.js';
 import { isSrDocument } from '../dicom/srParser.js';
+import { UNDECLARED_CHARSET_MODES, getUndeclaredCharsetMode, setUndeclaredCharsetMode } from '../dicom/charset.js';
 import { getLang, setLang as setI18nLang } from '../i18n.js';
 
 export { ANONYMIZE_PRESET_TAGS, isPreservedUidNode };
@@ -118,6 +119,9 @@ export class AppStore {
     const savedTheme = safeStorageGet('dcm_editor_theme');
     this.theme = savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : systemTheme();
     this.uiStyle = safeStorageGet('dcm_editor_ui') === 'raw' ? 'raw' : 'modern';
+    const savedCharsetMode = safeStorageGet('dcm_editor_undeclared_charset');
+    if (UNDECLARED_CHARSET_MODES.includes(savedCharsetMode)) setUndeclaredCharsetMode(savedCharsetMode);
+    this.undeclaredCharsetMode = getUndeclaredCharsetMode();
     this.lang = getLang();
     this.listeners = new Set();
     this.pixelVersion = 0;
@@ -912,6 +916,32 @@ export class AppStore {
 
   ensureUtf8Charset() {
     this._editActive((session) => session.ensureUtf8Charset());
+  }
+
+  convertGuessedCharsetToUtf8() {
+    return this._editActive((session) => session.convertGuessedCharsetToUtf8()) || 0;
+  }
+
+  /**
+   * Change how undeclared non-ASCII text is read, persist it, and re-read open files that have no
+   * edit history. Returns how many open files were skipped because they have history.
+   * @param {string} mode one of UNDECLARED_CHARSET_MODES
+   */
+  setUndeclaredCharsetMode(mode) {
+    if (!UNDECLARED_CHARSET_MODES.includes(mode)) return 0;
+    setUndeclaredCharsetMode(mode);
+    this.undeclaredCharsetMode = mode;
+    safeStorageSet('dcm_editor_undeclared_charset', mode);
+    let skipped = 0;
+    let changed = 0;
+    for (const entry of this.files) {
+      if (!entry.session?.doc) continue;
+      const result = entry.session.redecodeUndeclaredText();
+      if (result.skipped) skipped++;
+      changed += result.changed;
+    }
+    this.emit(changed ? 'document' : 'state');
+    return skipped;
   }
 
   previewAnonymization(rules, opts = {}) {

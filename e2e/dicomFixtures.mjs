@@ -101,3 +101,15 @@ export function encapsulatedFile(transferSyntaxUid, codestream, { rows, cols, bi
   ];
   return part10(transferSyntaxUid, chunks);
 }
+
+/** No (0008,0005), with the patient name written in EUC-KR bytes (홍^길동), as some devices do. */
+export function undeclaredEucKrFile() {
+  const eucKr = Uint8Array.from([0xc8, 0xab, 0x5e, 0xb1, 0xe6, 0xb5, 0xbf, 0x20]);
+  return part10('1.2.840.10008.1.2.1', [
+    ...element(0x0008, 0x0016, 'UI', uid('1.2.840.10008.5.1.4.1.1.7')),
+    ...element(0x0008, 0x0018, 'UI', uid('1.2.826.0.1.3680043.8.498.1')),
+    ...element(0x0008, 0x0060, 'CS', text('OT')),
+    ...element(0x0010, 0x0010, 'PN', eucKr),
+    ...element(0x0010, 0x0020, 'LO', text('ID1')),
+  ]);
+}

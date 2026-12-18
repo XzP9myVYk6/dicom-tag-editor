@@ -11,7 +11,7 @@
 
 import { getVrSpec, validateVrValue } from '../dicom/vrSpec.js';
 import { lookupUidName } from '../dicom/dictionary.js';
-import { hasNonAscii, isUtf8Charset, usesSpecificCharacterSet } from '../dicom/charset.js';
+import { GUESSED_CHARSET_LABELS, hasNonAscii, isUtf8Charset, keepsUndecodableRawText, usesSpecificCharacterSet } from '../dicom/charset.js';
 import { computeVm, formatByteSize } from '../dicom/parser.js';
 import { encodeNodePreviewBytes } from '../dicom/writer.js';
 import { generateDicomUid } from '../dicom/uid.js';
@@ -611,7 +611,19 @@ export class InspectorPanel {
       `;
     }
 
-    const charsetWarn = needsUtf8Warn
+    const guessed = Boolean(node.guessedCharset) && keepsUndecodableRawText(node);
+    const guessedCount = guessed ? (this.store.getActiveEntry()?.session?.listGuessedCharsetNodes().length || 0) : 0;
+    const charsetWarn = guessed
+      ? `
+        <div class="val-feedback val-warn charset-warn" data-charset-guessed="${escapeHtml(node.guessedCharset)}">
+          ${icons.alertCircle(14)}
+          <div>
+            <div>${t('inspCharsetGuessed', { charset: escapeHtml(GUESSED_CHARSET_LABELS[node.guessedCharset] || node.guessedCharset) })}</div>
+            ${guessedCount > 0 ? `<button class="btn btn-sm btn-primary" data-action="convert-utf8" style="margin-top:6px">${escapeHtml(t('inspConvertUtf8Btn', { count: guessedCount }))}</button>` : ''}
+          </div>
+        </div>
+      `
+      : needsUtf8Warn
       ? `
         <div class="val-feedback val-warn charset-warn">
           ${icons.alertCircle(14)}
@@ -858,9 +870,18 @@ export class InspectorPanel {
       case 'gen-uid':
         this.store.updateNodeValue(info.node.id, generateDicomUid());
         break;
-      case 'set-utf8':
-        this.store.ensureUtf8Charset();
+      case 'set-utf8': {
+        // Declaring UTF-8 over guessed legacy bytes would mix encodings, so convert those too.
+        const count = this.store.convertGuessedCharsetToUtf8();
+        if (count) this.callbacks.onToast?.(t('toastConvertedUtf8', { count }), 'ok');
+        else this.store.ensureUtf8Charset();
         break;
+      }
+      case 'convert-utf8': {
+        const count = this.store.convertGuessedCharsetToUtf8();
+        if (count) this.callbacks.onToast?.(t('toastConvertedUtf8', { count }), 'ok');
+        break;
+      }
       default:
         break;
     }

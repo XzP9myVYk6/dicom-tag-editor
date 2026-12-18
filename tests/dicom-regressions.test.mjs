@@ -10,6 +10,7 @@ import { generateSampleDicomBuffer } from '../src/dicom/sampleGenerator.js';
 import { extractSrDocument, formatSrMarkdown, isSrDocument } from '../src/dicom/srParser.js';
 import { writeDicomDocument, writeDicomDocumentWithLayout, encodeBinaryNumeric } from '../src/dicom/writer.js';
 import { validateVrValue } from '../src/dicom/vrSpec.js';
+import { decodeDicomText, setUndeclaredCharsetMode } from '../src/dicom/charset.js';
 import { formatDicomJson } from '../src/dicom/dcmdump.js';
 import { DICOM_DICTIONARY, lookupTag, lookupUidName, searchDictionary } from '../src/dicom/dictionary.js';
 import { buildCompareRows } from '../src/ui/compareView.js';
@@ -1816,4 +1817,86 @@ test('setting UTF-8 on a file without (0008,0005) keeps undecodable original tex
   const secondSave = await parse(await writeDicomDocument(store.doc));
   assert.deepEqual(Buffer.from(rawValue(secondSave, '00100010')), eucKrName);
   assert.equal(secondSave.datasetNodes.find((node) => node.tag === '00100020').value, '환자01');
+});
+
+const undeclaredTextFile = (...elements) => {
+  const text = ([tag, vr, bytes]) => {
+    const value = bytes.length % 2 ? Buffer.concat([bytes, Buffer.from(' ')]) : bytes;
+    const header = Buffer.alloc(8);
+    header.writeUInt16LE(tag >> 16, 0);
+    header.writeUInt16LE(tag & 0xffff, 2);
+    header.write(vr, 4, 'ascii');
+    header.writeUInt16LE(value.length, 6);
+    return Buffer.concat([header, value]);
+  };
+  return Buffer.concat([fileMeta(), ...elements.map(text)]);
+};
+
+test('undeclared non-ASCII text: auto mode reads strict UTF-8 or EUC-KR and never mistakes Latin-1 for Hangul', async (t) => {
+  t.after(() => setUndeclaredCharsetMode('auto'));
+  const decodeAs = (mode, bytes) => {
+    setUndeclaredCharsetMode(mode);
+    const { value, guessedCharset } = decodeDicomText(bytes, 'PN', '', '00100010');
+    return [value, guessedCharset];
+  };
+  const eucKr = hex('c8 ab 5e b1 e6 b5 bf'); // 홍^길동
+  const latin1 = Buffer.from('Café Müller', 'latin1');
+  const latinPair = Buffer.from('Ménès', 'latin1'); // é/è next to ASCII: a CP949 decoder would read Hangul
+  assert.deepEqual(decodeAs('auto', eucKr), ['홍^길동', 'euc-kr']);
+  assert.deepEqual(decodeAs('auto', Buffer.from('홍길동', 'utf8')), ['홍길동', 'utf-8']);
+  assert.equal(decodeAs('auto', latin1)[1], undefined);
+  assert.equal(decodeAs('auto', latinPair)[1], undefined);
+  assert.deepEqual(decodeAs('latin1', latin1), ['Café Müller', 'latin1']);
+  assert.deepEqual(decodeAs('euc-kr', eucKr), ['홍^길동', 'euc-kr']);
+  assert.deepEqual(decodeAs('euc-kr', Buffer.from('홍길동', 'utf8')), ['홍길동', 'utf-8']); // valid UTF-8 wins
+  assert.equal(decodeAs('none', eucKr)[1], undefined);
+  // A declared character set is never second-guessed.
+  setUndeclaredCharsetMode('auto');
+  assert.equal(decodeDicomText(eucKr, 'PN', 'ISO_IR 100', '00100010').guessedCharset, undefined);
+});
+
+test('guessed EUC-KR text keeps its bytes until converted to UTF-8 in one undoable step', async () => {
+  const eucKrName = hex('c8 ab 5e b1 e6 b5 bf');
+  const eucKrDesc = hex('b5 ce ba ce 20 43 54'); // 두부 CT
+  const file = undeclaredTextFile([0x00081030, 'LO', eucKrDesc], [0x00100010, 'PN', eucKrName], [0x00100020, 'LO', Buffer.from('ID1')]);
+  const store = new AppStore();
+  store.loadDocument(await parse(file));
+  const find = (doc, tag) => doc.datasetNodes.find((node) => node.tag === tag);
+  assert.deepEqual([find(store.doc, '00100010').value, find(store.doc, '00100010').guessedCharset], ['홍^길동', 'euc-kr']);
+  const charsetWarnings = (doc) => runDicomQaCheck(doc).warnings.filter((w) => w.code.startsWith('qaCharset'))
+    .map((w) => [w.code, w.params.count, w.params.charset]);
+  assert.deepEqual(charsetWarnings(store.doc), [['qaCharsetGuessed', 2, 'EUC-KR']]);
+
+  // Untouched: saved byte-for-byte.
+  assert.deepEqual(Buffer.from(await writeDicomDocument(store.doc)), file);
+
+  assert.equal(store.convertGuessedCharsetToUtf8(), 2);
+  assert.equal(store.undoStack.length, 1);
+  const converted = await parse(await writeDicomDocument(store.doc));
+  assert.equal(find(converted, '00080005').value, 'ISO_IR 192');
+  assert.deepEqual(Buffer.from(find(converted, '00100010').rawBytes), Buffer.from('홍^길동', 'utf8'));
+  assert.equal(find(converted, '00081030').value, '두부 CT');
+  assert.equal(find(converted, '00100010').charsetError, false);
+  assert.deepEqual(charsetWarnings(converted), []);
+
+  store.undo();
+  assert.equal(find(store.doc, '00100010').guessedCharset, 'euc-kr');
+  assert.deepEqual(Buffer.from(await writeDicomDocument(store.doc)), file);
+});
+
+test('changing the undeclared-charset setting re-reads open files without edit history', async (t) => {
+  t.after(() => setUndeclaredCharsetMode('auto'));
+  const file = undeclaredTextFile([0x00100010, 'PN', Buffer.from('Café', 'latin1')]);
+  const store = new AppStore();
+  store.loadDocument(await parse(file));
+  const edited = await parse(file);
+  store.loadDocument(edited, null, { append: true });
+  store.updateNodeValue(edited.datasetNodes.find((n) => n.tag === '00100010').id, 'EDITED');
+  const pn = store.files[0].session.doc.datasetNodes[0];
+  assert.equal(pn.guessedCharset, undefined);
+
+  assert.equal(store.setUndeclaredCharsetMode('latin1'), 1); // the edited file is skipped
+  assert.deepEqual([pn.value, pn.originalValue, pn.guessedCharset], ['Café', 'Café', 'latin1']);
+  assert.equal(countDocChanges(store.files[0].session.doc), 0);
+  assert.deepEqual(Buffer.from(await writeDicomDocument(store.files[0].session.doc)), file);
 });
